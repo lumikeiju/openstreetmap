@@ -1,29 +1,17 @@
 <!-- @format -->
 
-# Lumikeiju's OpenStreetMap - Changelog
+# Changelog
 
-All notable changes to {{project_name}} are documented in this file.
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) · [Semantic Versioning](https://semver.org/) · [Conventional Commits](https://www.conventionalcommits.org/).
 
-The format of this changelog is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
-
-This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) and [Conventional Commits](https://www.conventionalcommits.org/).
-
-## Unreleased
-
-### Added
-
--
+## v1.1.0 (2026-12-06)
 
 ### Changed
 
--
-
-### Fixed
-
--
+- Removed duplicate JOSM components now maintained in [Saarelai](https://github.com/lumikeiju/saarelai)
 
 ## v1.0.0 (2026-09-05)
 
 ### Changed
 
-- Updated userscripts\better-newkeys.user.js
+- Updated better-newkeys userscript
