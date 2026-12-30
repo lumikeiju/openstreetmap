@@ -3,187 +3,214 @@
 // ==UserScript==
 // @name         better-newkeys
 // @namespace    https://github.com/Lumikeiju/openstreetmap
-// @version      1.7.3
+// @version      1.7.4
 // @description  Choose the Overpass server, theme, table font, and addressed keys on OSM Latest Keys.
 // @match        https://osm.janmichel.eu/taginfo/newkeys.htm
 // @grant        GM_addStyle
 // @grant        GM_getValue
 // @grant        GM_setValue
+// @grant        GM_addValueChangeListener
 // @run-at       document-idle
+// @noframes
 // ==/UserScript==
 
 (function () {
   "use strict";
 
   const DEFAULT_SERVER = "https://overpass-api.de";
-  const STORAGE_KEY = "overpass-server";
+  const SERVER_STORAGE_KEY = "overpass-server";
   const THEME_STORAGE_KEY = "theme";
   const MONOSPACE_STORAGE_KEY = "monospace";
-  const ADDRESSED_KEYS_STORAGE_KEY = "addressed-keys";
+  const LEGACY_ADDRESSED_KEYS_STORAGE_KEY = "addressed-keys";
+  const ADDRESSED_KEY_STORAGE_PREFIX = "addressed-key:";
   const LIGHT_THEME = "light";
   const DARK_THEME = "dark";
   const DEFAULT_MONOSPACE = true;
   const NEXT_FONT = "atkinson-hyperlegible-next";
   const MONOSPACE_FONT = "atkinson-hyperlegible-mono";
-  const ORIGINAL_HREF_ATTRIBUTE = "data-better-newkeys-original-href";
   const ORIGINAL_OVERPASS_HOST = "overpass-api.de";
   const CONTROL_ID = "better-newkeys-overpass-server";
   const THEME_TOGGLE_ID = "better-newkeys-theme-toggle";
   const MONOSPACE_TOGGLE_ID = "better-newkeys-monospace-toggle";
   const ADDRESSED_COLUMN_CLASS = "better-newkeys-addressed-column";
+  const ADDRESSED_SAVE_ERROR = "Could not save the addressed mark. Try again.";
   const CREDITS_ID = "better-newkeys-credits";
+  const COLUMN_LABELS = ["Key", "Count", "First Seen", "Last Seen", "Editor"];
+  const EDITOR_LABELS = new Map([
+    ["L", "Level0"],
+    ["T", "Taginfo"],
+    ["J", "JOSM"],
+    ["O", "Overpass Turbo"]
+  ]);
   const LEVEL0_HOST = "level0.osmz.ru";
+  const INTERPRETER_PATH = "/api/interpreter";
+  const LEGACY_XAPI_PATH = "/api/xapi_meta";
   const LEVEL0_SUPPORTED_ENDPOINTS = [
-    /^overpass\.osm\.rambler\.ru\/cgi\/interpreter$/i,
-    /^overpass-api\.de\/api\/interpreter$/i,
-    /^api\.openstreetmap\.fr\/oapi\/interpreter$/i,
-    /^overpass\.openstreetmap\.ie\/api\/interpreter$/i,
-    /^dev\.overpass-api\.de\/[a-z0-9_]+\/interpreter$/i,
-    /^overpass\.private\.coffee\/api\/interpreter$/i,
-    /^overpass\.osm\.jp\/api\/interpreter$/i,
-    /^maps\.mail\.ru\/osm\/tools\/overpass\/api\/interpreter$/i,
+    /^overpass\.osm\.rambler\.ru\/cgi\/interpreter$/,
+    /^overpass-api\.de\/api\/interpreter$/,
+    /^api\.openstreetmap\.fr\/oapi\/interpreter$/,
+    /^overpass\.openstreetmap\.ie\/api\/interpreter$/,
+    /^dev\.overpass-api\.de\/[a-z0-9_]+\/interpreter$/,
+    /^overpass\.private\.coffee\/api\/interpreter$/,
+    /^overpass\.osm\.jp\/api\/interpreter$/,
+    /^maps\.mail\.ru\/osm\/tools\/overpass\/api\/interpreter$/
   ];
+  const originalEditorHrefs = new WeakMap();
 
   function isHttpUrl(url) {
     return url.protocol === "http:" || url.protocol === "https:";
   }
 
-  function normalizeServer(value) {
-    const server = value.trim();
-    const serverUrl = new URL(server);
+  function parseUrl(value, base) {
+    try {
+      return new URL(value, base);
+    } catch {
+      return null;
+    }
+  }
 
-    if (!isHttpUrl(serverUrl)) {
-      throw new TypeError("The Overpass server must use HTTP or HTTPS.");
+  function normalizeServer(value) {
+    const server = typeof value === "string" ? value.trim() : "";
+    const serverUrl = parseUrl(server);
+
+    if (
+      !serverUrl ||
+      !/^https?:\/\/[^/?#]/i.test(server) ||
+      /[\u0000-\u0020\u007f\\]/.test(server)
+    ) {
+      throw new TypeError("Enter a complete HTTP or HTTPS Overpass URL.");
+    }
+    if (serverUrl.username || serverUrl.password) {
+      throw new TypeError(
+        "Remove the username and password from the Overpass URL."
+      );
+    }
+    if (serverUrl.searchParams.has("data")) {
+      throw new TypeError("Remove the data parameter from the Overpass URL.");
     }
 
     return server;
   }
 
-  function joinSearchParameters(serverSearch, endpointSearch) {
-    if (!serverSearch) {
-      return endpointSearch;
-    }
-
-    if (!endpointSearch) {
-      return serverSearch;
-    }
-
-    return `${serverSearch}&${endpointSearch.substring(1)}`;
-  }
-
-  function createServerEndpoint(server, originalEndpoint) {
-    const serverUrl = new URL(server);
-    const endpointUrl = new URL(originalEndpoint);
-    const serverPath = serverUrl.pathname.replace(/\/+$/, "");
-    const endpointPath = endpointUrl.pathname.replace(/^\/api(?=\/|$)/i, "");
-    const serverIncludesApi = /\/api$/i.test(serverPath);
-
-    serverUrl.pathname = serverIncludesApi
-      ? `${serverPath}${endpointPath}`
-      : `${serverPath}${endpointUrl.pathname}`;
-    serverUrl.search = joinSearchParameters(
-      serverUrl.search,
-      endpointUrl.search
-    );
-    serverUrl.hash = serverUrl.hash || endpointUrl.hash;
-
-    return serverUrl.href;
-  }
-
-  function isOriginalOverpassEndpoint(url) {
+  function isLevel0CompatibleEndpoint(endpoint) {
     return (
-      isHttpUrl(url) && url.hostname.toLowerCase() === ORIGINAL_OVERPASS_HOST
+      !endpoint.port &&
+      LEVEL0_SUPPORTED_ENDPOINTS.some((pattern) =>
+        pattern.test(`${endpoint.hostname}${endpoint.pathname}`)
+      )
     );
   }
 
-  function getEmbeddedOverpassEndpoint(originalHref) {
-    const linkUrl = new URL(originalHref, document.baseURI);
-    const embeddedEndpoint = linkUrl.searchParams.get("url");
+  function getServerInterpreter(server) {
+    const endpoint = new URL(server);
+    const serverPath = endpoint.pathname.replace(/\/+$/, "");
+    endpoint.pathname = serverPath;
 
-    if (!embeddedEndpoint) {
-      return null;
-    }
-
-    const endpointUrl = new URL(embeddedEndpoint);
-
-    return isOriginalOverpassEndpoint(endpointUrl) ? endpointUrl : null;
-  }
-
-  function isJosmImportLink(linkUrl) {
-    return (
-      isHttpUrl(linkUrl) &&
-      linkUrl.port === "8111" &&
-      linkUrl.pathname === "/import" &&
-      ["localhost", "127.0.0.1", "[::1]"].includes(linkUrl.hostname)
-    );
-  }
-
-  function isLevel0Link(linkUrl) {
-    return isHttpUrl(linkUrl) && linkUrl.hostname === LEVEL0_HOST;
-  }
-
-  function isLevel0CompatibleEndpoint(endpointUrl) {
-    const hostAndPath = `${endpointUrl.hostname}${endpointUrl.pathname}`;
-
-    return LEVEL0_SUPPORTED_ENDPOINTS.some((pattern) =>
-      pattern.test(hostAndPath)
-    );
-  }
-
-  function createJosmImportHref(endpointUrl) {
-    const josmUrl = new URL("http://localhost:8111/import");
-
-    josmUrl.searchParams.set("url", endpointUrl.href);
-
-    return josmUrl.href;
-  }
-
-  function getRewrittenHref(originalHref, server) {
-    const linkUrl = new URL(originalHref, document.baseURI);
-    const embeddedEndpoint = getEmbeddedOverpassEndpoint(originalHref);
-
-    if (embeddedEndpoint && isHttpUrl(linkUrl)) {
-      linkUrl.searchParams.set(
-        "url",
-        createServerEndpoint(server, embeddedEndpoint.href)
-      );
-      return linkUrl.href;
-    }
-
-    if (!isOriginalOverpassEndpoint(linkUrl)) {
-      return null;
-    }
-
-    return createServerEndpoint(server, linkUrl.href);
-  }
-
-  function getJosmImportHref(editorCell, server) {
-    for (const link of editorCell.querySelectorAll("a")) {
-      const originalHref =
-        link.getAttribute(ORIGINAL_HREF_ATTRIBUTE) ?? link.getAttribute("href");
-
-      if (!originalHref) {
-        continue;
-      }
-
-      try {
-        const endpointUrl = getEmbeddedOverpassEndpoint(originalHref);
-
-        if (endpointUrl) {
-          return createJosmImportHref(
-            new URL(createServerEndpoint(server, endpointUrl.href))
-          );
-        }
-      } catch {
-        continue;
+    if (!/\/interpreter$/i.test(serverPath)) {
+      endpoint.pathname = `${serverPath}/interpreter`;
+      // Keep the existing prefix convention for proxies and custom mounts.
+      if (
+        !/\/(?:api|oapi|cgi)$/i.test(serverPath) &&
+        !isLevel0CompatibleEndpoint(endpoint)
+      ) {
+        endpoint.pathname = `${serverPath}${INTERPRETER_PATH}`;
       }
     }
 
-    return null;
+    return endpoint;
+  }
+
+  function createServerEndpoint(interpreter, originalEndpoint) {
+    const endpoint = new URL(interpreter);
+    const serverSearch = endpoint.search;
+    if (originalEndpoint.search) {
+      // Keep any leading data= parameter ahead of the configured options.
+      endpoint.search = serverSearch
+        ? `${originalEndpoint.search}&${serverSearch.slice(1)}`
+        : originalEndpoint.search;
+    }
+    endpoint.hash ||= originalEndpoint.hash;
+    return endpoint.href;
+  }
+
+  function isOriginalOverpassEndpoint(url, path = INTERPRETER_PATH) {
+    return (
+      url?.hostname === ORIGINAL_OVERPASS_HOST &&
+      !url.port &&
+      !url.username &&
+      !url.password &&
+      isHttpUrl(url) &&
+      url.pathname === path
+    );
+  }
+
+  function getLevel0OverpassEndpoint(linkUrl) {
+    const value = linkUrl.searchParams.get("url");
+    const endpoint = value ? parseUrl(value) : null;
+    if (!isOriginalOverpassEndpoint(endpoint)) {
+      return null;
+    }
+
+    const queries = endpoint.searchParams.getAll("data");
+    if (queries.length !== 1 || !queries[0].trim()) {
+      return null;
+    }
+
+    // Level0 recognizes a literal data= at the start of the query string.
+    const parameters = endpoint.search.slice(1).split("&");
+    const dataIndex = parameters.findIndex((part) => part.startsWith("data="));
+    if (dataIndex === -1) {
+      return null;
+    }
+    if (dataIndex > 0) {
+      const [query] = parameters.splice(dataIndex, 1);
+      endpoint.search = [query, ...parameters].join("&");
+    }
+    return endpoint;
+  }
+
+  function readJosmImport(url) {
+    // JOSM treats everything following url= as the nested URL.
+    const query = url.search;
+    const urlStart = query.startsWith("?url=") ? 0 : query.indexOf("&url=");
+    if (urlStart === -1) {
+      return null;
+    }
+    const options = query.slice(1, urlStart);
+    const encodedUrl = query.slice(urlStart + "&url=".length);
+    try {
+      const value = decodeURIComponent(encodedUrl.replaceAll("+", " "));
+      return { options, endpoint: parseUrl(value) };
+    } catch {
+      return null;
+    }
+  }
+
+  function isLevel0Link(url) {
+    return url.hostname === LEVEL0_HOST && !url.port;
+  }
+
+  function isJosmImportLink(url) {
+    return (
+      url.port === "8111" &&
+      url.pathname === "/import" &&
+      ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)
+    );
+  }
+
+  function readEditorLink(link) {
+    const href = originalEditorHrefs.get(link) ?? link.getAttribute("href");
+    const url = href ? parseUrl(href, document.baseURI) : null;
+
+    if (!url || !isHttpUrl(url) || url.username || url.password) {
+      return null;
+    }
+
+    return { link, href, url };
   }
 
   function getEditorColumnIndex(table) {
-    const headerRow = table.querySelector("tr");
+    const headerRow = table.querySelector("thead tr");
 
     if (!headerRow) {
       return -1;
@@ -203,162 +230,235 @@
 
     let rewrittenLinkCount = 0;
     let skippedLevel0LinkCount = 0;
+    const interpreter = getServerInterpreter(server);
+    const level0Compatible = isLevel0CompatibleEndpoint(interpreter);
 
-    editorSurface.querySelectorAll("tr").forEach((row) => {
+    editorSurface.querySelectorAll("tbody tr").forEach((row) => {
       const editorCell = row.cells[editorColumnIndex];
 
       if (!editorCell) {
         return;
       }
 
-      editorCell.querySelectorAll("a").forEach((link) => {
-        const editorOption = link.textContent.trim();
-        const editorOptionMatch = editorOption.match(/^\(([^()]+)\)$/);
-        const originalHref =
-          link.getAttribute(ORIGINAL_HREF_ATTRIBUTE) ??
-          link.getAttribute("href");
-
-        if (editorOptionMatch) {
-          link.textContent = editorOptionMatch[1];
+      const editorLinks = [];
+      let level0Endpoint;
+      for (const link of editorCell.querySelectorAll("a")) {
+        const original = readEditorLink(link);
+        if (original) {
+          if (isLevel0Link(original.url)) {
+            const endpoint = getLevel0OverpassEndpoint(original.url);
+            if (endpoint) {
+              original.level0Endpoint = endpoint;
+              level0Endpoint ??= endpoint;
+            }
+          }
+          editorLinks.push(original);
         }
+      }
 
-        if (!originalHref) {
-          return;
-        }
+      for (const original of editorLinks) {
+        const { link, href, url } = original;
+        let rewrittenHref;
 
-        try {
-          const linkUrl = new URL(originalHref, document.baseURI);
-          const embeddedEndpoint = getEmbeddedOverpassEndpoint(originalHref);
-
-          if (
-            isLevel0Link(linkUrl) &&
-            embeddedEndpoint &&
-            !isLevel0CompatibleEndpoint(
-              new URL(createServerEndpoint(server, embeddedEndpoint.href))
-            )
-          ) {
-            link.setAttribute(ORIGINAL_HREF_ATTRIBUTE, originalHref);
-            link.setAttribute("href", originalHref);
+        if (original.level0Endpoint) {
+          if (!level0Compatible) {
+            if (link.getAttribute("href") !== href) {
+              link.setAttribute("href", href);
+            }
             skippedLevel0LinkCount += 1;
-            return;
+            continue;
           }
-
-          const rewrittenHref = isJosmImportLink(linkUrl)
-            ? getJosmImportHref(editorCell, server)
-            : getRewrittenHref(originalHref, server);
-
-          if (!rewrittenHref) {
-            return;
+          url.searchParams.set(
+            "url",
+            createServerEndpoint(interpreter, original.level0Endpoint)
+          );
+          rewrittenHref = url.href;
+        } else if (isJosmImportLink(url)) {
+          const request = readJosmImport(url);
+          if (!request) {
+            continue;
           }
-
-          link.setAttribute(ORIGINAL_HREF_ATTRIBUTE, originalHref);
-          link.setAttribute("href", rewrittenHref);
-          rewrittenLinkCount += 1;
-        } catch {
-          return;
+          // The upstream JOSM link uses legacy XAPI. Reuse the row's XML query.
+          const endpoint = isOriginalOverpassEndpoint(
+            request.endpoint,
+            LEGACY_XAPI_PATH
+          )
+            ? level0Endpoint
+            : request.endpoint;
+          if (!isOriginalOverpassEndpoint(endpoint)) {
+            continue;
+          }
+          const nestedUrl = encodeURIComponent(
+            createServerEndpoint(interpreter, endpoint)
+          );
+          const options = request.options ? `${request.options}&` : "";
+          url.search = `?${options}url=${nestedUrl}`;
+          rewrittenHref = url.href;
+        } else if (isOriginalOverpassEndpoint(url)) {
+          rewrittenHref = createServerEndpoint(interpreter, url);
+        } else {
+          continue;
         }
-      });
+
+        originalEditorHrefs.set(link, href);
+        if (link.getAttribute("href") !== rewrittenHref) {
+          link.setAttribute("href", rewrittenHref);
+        }
+        rewrittenLinkCount += 1;
+      }
     });
 
     return { rewrittenLinkCount, skippedLevel0LinkCount };
   }
 
-  function addServerControl(
-    editorSurface,
-    savedServer,
-    savedTheme,
-    savedMonospace,
-    insertionPoint
-  ) {
+  function upgradePublicLinks(table) {
+    const publicHosts = new Set([
+      "taginfo.openstreetmap.org",
+      "overpass-turbo.eu"
+    ]);
+
+    for (const link of table.querySelectorAll("a[href]")) {
+      const url = parseUrl(link.getAttribute("href"), document.baseURI);
+      if (
+        url?.protocol === "http:" &&
+        publicHosts.has(url.hostname) &&
+        !url.port &&
+        !url.username &&
+        !url.password
+      ) {
+        url.protocol = "https:";
+        link.href = url.href;
+      }
+    }
+  }
+
+  function labelEditorLinks(table) {
+    const editorColumnIndex = getEditorColumnIndex(table);
+    for (const row of table.tBodies[0].rows) {
+      const cell = row.cells[editorColumnIndex];
+      if (!cell) {
+        continue;
+      }
+
+      for (const link of cell.querySelectorAll("a")) {
+        const match = link.textContent.trim().match(/^\(([^()]+)\)$/);
+        if (!match) {
+          continue;
+        }
+
+        const shortcut = match[1];
+        link.textContent = shortcut;
+        const editor = EDITOR_LABELS.get(shortcut);
+        if (editor) {
+          link.setAttribute("aria-label", `${shortcut} (${editor})`);
+          link.title ||= editor;
+        }
+      }
+    }
+  }
+
+  function createAppearanceToggle(id, text, checked, save) {
+    const label = document.createElement("label");
+    const toggle = document.createElement("input");
+    label.className = "better-newkeys-appearance-toggle";
+    label.htmlFor = id;
+    toggle.id = id;
+    toggle.type = "checkbox";
+    toggle.checked = checked;
+    toggle.setAttribute("role", "switch");
+    toggle.addEventListener("change", () => {
+      if (!save(toggle.checked)) {
+        toggle.checked = !toggle.checked;
+      }
+    });
+    label.append(toggle, text);
+    return label;
+  }
+
+  function addServerControl(editorSurface, settings, status) {
     const form = document.createElement("form");
     const label = document.createElement("label");
     const input = document.createElement("input");
     const saveButton = document.createElement("button");
     const appearanceToggles = document.createElement("div");
-    const themeLabel = document.createElement("label");
-    const themeToggle = document.createElement("input");
-    const themeText = document.createElement("span");
-    const monospaceLabel = document.createElement("label");
-    const monospaceToggle = document.createElement("input");
-    const monospaceText = document.createElement("span");
-    const status = document.createElement("output");
 
     form.id = CONTROL_ID;
 
     label.htmlFor = "better-newkeys-overpass-server-input";
-    label.textContent = "Overpass Server";
+    label.textContent = "Overpass server for JOSM and Level0";
 
     input.id = "better-newkeys-overpass-server-input";
     input.type = "text";
-    input.value = savedServer;
+    input.value = settings.server;
     input.autocomplete = "url";
     input.inputMode = "url";
-    input.placeholder = "https://overpass.example/api/";
+    input.placeholder = "https://overpass.example/api/interpreter";
     input.spellcheck = false;
 
     saveButton.type = "submit";
     saveButton.textContent = "Save";
 
     appearanceToggles.className = "better-newkeys-appearance-toggles";
-
-    themeLabel.className = "better-newkeys-appearance-toggle";
-    themeLabel.htmlFor = THEME_TOGGLE_ID;
-
-    themeToggle.id = THEME_TOGGLE_ID;
-    themeToggle.type = "checkbox";
-    themeToggle.checked = savedTheme === DARK_THEME;
-    themeToggle.setAttribute("role", "switch");
-    themeToggle.setAttribute("aria-checked", String(themeToggle.checked));
-
-    themeText.textContent = "Dark mode";
-    themeLabel.append(themeToggle, themeText);
-
-    monospaceLabel.className = "better-newkeys-appearance-toggle";
-    monospaceLabel.htmlFor = MONOSPACE_TOGGLE_ID;
-
-    monospaceToggle.id = MONOSPACE_TOGGLE_ID;
-    monospaceToggle.type = "checkbox";
-    monospaceToggle.checked = savedMonospace;
-    monospaceToggle.setAttribute("role", "switch");
-    monospaceToggle.setAttribute(
-      "aria-checked",
-      String(monospaceToggle.checked)
+    appearanceToggles.append(
+      createAppearanceToggle(
+        THEME_TOGGLE_ID,
+        "Dark mode",
+        settings.theme === DARK_THEME,
+        (enabled) => {
+          const theme = enabled ? DARK_THEME : LIGHT_THEME;
+          if (!saveSetting(THEME_STORAGE_KEY, theme)) {
+            return false;
+          }
+          applyTheme(theme);
+          return true;
+        }
+      ),
+      createAppearanceToggle(
+        MONOSPACE_TOGGLE_ID,
+        "Monospace",
+        settings.monospace,
+        (enabled) => {
+          if (!saveSetting(MONOSPACE_STORAGE_KEY, enabled)) {
+            return false;
+          }
+          applyTableFont(enabled);
+          return true;
+        }
+      )
     );
 
-    monospaceText.textContent = "Monospace";
-    monospaceLabel.append(monospaceToggle, monospaceText);
-
-    appearanceToggles.append(themeLabel, monospaceLabel);
-
-    status.className = "better-newkeys-status";
-    status.setAttribute("aria-live", "polite");
-
-    form.append(label, input, saveButton, appearanceToggles, status);
-    insertionPoint.parentNode.insertBefore(form, insertionPoint);
+    form.append(label, input, saveButton, appearanceToggles, status.output);
+    editorSurface.before(form);
 
     input.addEventListener("input", () => {
       input.setCustomValidity("");
-      status.textContent = "";
     });
 
-    themeToggle.addEventListener("change", () => {
-      const theme = themeToggle.checked ? DARK_THEME : LIGHT_THEME;
+    function saveSetting(key, value) {
+      try {
+        GM_setValue(key, value);
+      } catch {
+        status.message.textContent = "Could not save the setting. Try again.";
+        return false;
+      }
+      status.message.textContent = "";
+      return true;
+    }
 
-      applyTheme(theme);
-      themeToggle.setAttribute("aria-checked", String(themeToggle.checked));
-      GM_setValue(THEME_STORAGE_KEY, theme);
-    });
-
-    monospaceToggle.addEventListener("change", () => {
-      const monospace = monospaceToggle.checked;
-
-      applyTableFont(monospace);
-      monospaceToggle.setAttribute(
-        "aria-checked",
-        String(monospaceToggle.checked)
+    function applyServer(server, showSavedMessage) {
+      const { rewrittenLinkCount, skippedLevel0LinkCount } = rewriteEditorLinks(
+        editorSurface,
+        server
       );
-      GM_setValue(MONOSPACE_STORAGE_KEY, monospace);
-    });
+      if (showSavedMessage) {
+        status.message.textContent = rewrittenLinkCount === 1
+          ? "Saved. 1 editor link uses this server."
+          : `Saved. ${rewrittenLinkCount} editor links use this server.`;
+      }
+      status.serverNotice.textContent = skippedLevel0LinkCount
+        ? "Level0 keeps its original server because it cannot load this endpoint."
+        : "";
+    }
 
     form.addEventListener("submit", (event) => {
       event.preventDefault();
@@ -367,47 +467,50 @@
 
       try {
         server = normalizeServer(input.value);
-      } catch {
-        input.setCustomValidity("Enter a valid HTTP or HTTPS URL.");
+      } catch (error) {
+        input.setCustomValidity(error.message);
         input.reportValidity();
         return;
       }
 
       input.setCustomValidity("");
+      if (!saveSetting(SERVER_STORAGE_KEY, server)) {
+        return;
+      }
+
       input.value = server;
-      GM_setValue(STORAGE_KEY, server);
-      const { rewrittenLinkCount, skippedLevel0LinkCount } = rewriteEditorLinks(
-        editorSurface,
-        server
-      );
-      status.textContent = `Saved. ${rewrittenLinkCount} editor links updated.${skippedLevel0LinkCount ? ` Level0 keeps its original server because it cannot load this endpoint.` : ""}`;
+      applyServer(server, true);
     });
+
+    applyServer(settings.server, false);
+  }
+
+  function readStoredValue(key, fallback) {
+    try {
+      return GM_getValue(key, fallback);
+    } catch {
+      return fallback;
+    }
   }
 
   function getSavedServer() {
     try {
-      return normalizeServer(GM_getValue(STORAGE_KEY, DEFAULT_SERVER));
+      const value = readStoredValue(SERVER_STORAGE_KEY, DEFAULT_SERVER);
+      return normalizeServer(value);
     } catch {
       return DEFAULT_SERVER;
     }
   }
 
-  function getSavedTheme() {
-    try {
-      return GM_getValue(THEME_STORAGE_KEY, DARK_THEME) === DARK_THEME
-        ? DARK_THEME
-        : LIGHT_THEME;
-    } catch {
-      return DARK_THEME;
-    }
-  }
+  function getSavedSettings() {
+    const theme = readStoredValue(THEME_STORAGE_KEY, DARK_THEME);
+    const monospace = readStoredValue(MONOSPACE_STORAGE_KEY, DEFAULT_MONOSPACE);
 
-  function getSavedMonospace() {
-    try {
-      return GM_getValue(MONOSPACE_STORAGE_KEY, DEFAULT_MONOSPACE) === true;
-    } catch {
-      return DEFAULT_MONOSPACE;
-    }
+    return {
+      server: getSavedServer(),
+      theme: theme === LIGHT_THEME ? LIGHT_THEME : DARK_THEME,
+      monospace: typeof monospace === "boolean" ? monospace : DEFAULT_MONOSPACE
+    };
   }
 
   function applyTheme(theme) {
@@ -420,27 +523,58 @@
       : NEXT_FONT;
   }
 
-  function getAddressedKeys() {
-    try {
-      const addressedKeys = GM_getValue(ADDRESSED_KEYS_STORAGE_KEY, []);
+  function bindAddressedCheckboxes(key, checkboxes, wasAddressed, message) {
+    // Preserve old marks as defaults. Each explicit choice, including false,
+    // belongs to a single key so independent tabs cannot overwrite other keys.
+    const storageKey = ADDRESSED_KEY_STORAGE_PREFIX + key;
+    let addressed = wasAddressed;
 
-      return new Set(
-        Array.isArray(addressedKeys)
-          ? addressedKeys.filter(
-              (addressedKey) => typeof addressedKey === "string"
-            )
-          : []
-      );
-    } catch {
-      return new Set();
+    function showAddressed(value) {
+      addressed = typeof value === "boolean" ? value : wasAddressed;
+      checkboxes.forEach((checkbox) => {
+        checkbox.checked = addressed;
+      });
     }
+
+    function refresh() {
+      showAddressed(readStoredValue(storageKey, addressed));
+    }
+
+    let refreshOnFocus;
+    try {
+      GM_addValueChangeListener(storageKey, (_key, _oldValue, value, remote) => {
+        if (remote) {
+          showAddressed(value);
+        }
+      });
+    } catch {
+      // A missing listener must not prevent the table or settings from loading.
+      refreshOnFocus = refresh;
+    }
+    refresh();
+
+    checkboxes.forEach((checkbox) => {
+      checkbox.addEventListener("change", () => {
+        const checked = checkbox.checked;
+
+        try {
+          GM_setValue(storageKey, checked);
+        } catch {
+          showAddressed(addressed);
+          message.textContent = ADDRESSED_SAVE_ERROR;
+          return;
+        }
+
+        showAddressed(checked);
+        if (message.textContent === ADDRESSED_SAVE_ERROR) {
+          message.textContent = "";
+        }
+      });
+    });
+    return refreshOnFocus;
   }
 
-  function saveAddressedKeys(addressedKeys) {
-    GM_setValue(ADDRESSED_KEYS_STORAGE_KEY, Array.from(addressedKeys).sort());
-  }
-
-  function addAddressedCheckboxes(table, addressedKeys) {
+  function addAddressedCheckboxes(table, message) {
     const headerRow = table.tHead?.rows[0];
     const tableBody = table.tBodies[0];
 
@@ -448,7 +582,11 @@
       return;
     }
 
+    const originalColumnCount = headerRow.cells.length;
     const headerCell = document.createElement("th");
+    const savedKeys = readStoredValue(LEGACY_ADDRESSED_KEYS_STORAGE_KEY, []);
+    const legacyKeys = new Set(Array.isArray(savedKeys) ? savedKeys : []);
+    const checkboxesByKey = new Map();
 
     headerCell.className = ADDRESSED_COLUMN_CLASS;
     headerCell.scope = "col";
@@ -458,64 +596,88 @@
 
     Array.from(tableBody.rows).forEach((row) => {
       const keyCell = row.cells[0];
-      const key = keyCell?.textContent.trim();
-
-      if (!key) {
+      if (row.cells.length !== originalColumnCount) {
+        if (row.cells.length === 1 && keyCell.colSpan === originalColumnCount) {
+          keyCell.colSpan += 1;
+        }
         return;
       }
 
       const cell = document.createElement("td");
-      const checkbox = document.createElement("input");
-
       cell.className = ADDRESSED_COLUMN_CLASS;
+      row.prepend(cell);
+
+      const keyLink = keyCell.querySelector("a");
+      const key = keyLink?.textContent ?? keyCell.textContent;
+      if (!key || (!keyLink && !key.trim())) {
+        return;
+      }
+
+      const checkbox = document.createElement("input");
       checkbox.type = "checkbox";
-      checkbox.checked = addressedKeys.has(key);
-      checkbox.setAttribute("aria-label", `Mark ${key} as addressed`);
+      checkbox.setAttribute("aria-label", `Addressed: ${key}`);
+      cell.append(checkbox);
 
       if (!keyCell.title) {
         keyCell.title = key;
       }
 
-      cell.append(checkbox);
-      row.insertBefore(cell, row.firstChild);
-
-      checkbox.addEventListener("change", () => {
-        if (checkbox.checked) {
-          addressedKeys.add(key);
-        } else {
-          addressedKeys.delete(key);
-        }
-
-        saveAddressedKeys(addressedKeys);
-      });
+      if (!checkboxesByKey.has(key)) {
+        checkboxesByKey.set(key, []);
+      }
+      checkboxesByKey.get(key).push(checkbox);
     });
+
+    const refreshOnFocus = [];
+    for (const [key, checkboxes] of checkboxesByKey) {
+      const refresh = bindAddressedCheckboxes(
+        key,
+        checkboxes,
+        legacyKeys.has(key),
+        message
+      );
+      if (refresh) {
+        refreshOnFocus.push(refresh);
+      }
+    }
+    if (refreshOnFocus.length) {
+      window.addEventListener("focus", () => {
+        refreshOnFocus.forEach((refresh) => refresh());
+      });
+    }
   }
 
   function fixTableHeaders(table) {
-    const headerRow = table.tHead?.rows[0];
+    // Rebuild the header so the upstream sorter cannot compete with ours.
+    table.classList.remove("table-sort");
+    const head = document.createElement("thead");
+    const headerRow = head.insertRow();
 
-    if (!headerRow) {
-      return;
+    for (const label of COLUMN_LABELS) {
+      const header = document.createElement("th");
+      header.scope = "col";
+      header.textContent = label;
+      headerRow.append(header);
     }
-
-    const expandedLabels = new Map([
-      ["FirstSeen", "First Seen"],
-      ["LastSeen", "Last Seen"],
-    ]);
-
-    Array.from(headerRow.cells).forEach((headerCell) => {
-      const expandedLabel = expandedLabels.get(headerCell.textContent.trim());
-
-      if (expandedLabel) {
-        headerCell.textContent = expandedLabel;
-      }
-    });
+    table.tHead = head;
   }
 
   function findNewKeysTable() {
-    return Array.from(document.querySelectorAll("table")).find(
-      (table) => getEditorColumnIndex(table) !== -1
-    );
+    const compactLabels = COLUMN_LABELS.map((label) => label.replace(/ /g, ""));
+    return Array.from(document.querySelectorAll("table")).find((table) => {
+      const cells = Array.from(table.tHead?.rows[0]?.cells ?? []);
+      return (
+        table.tBodies.length <= 1 &&
+        table.tHead?.rows.length === 1 &&
+        cells.length === compactLabels.length &&
+        cells.every(
+          (cell, index) =>
+            cell.colSpan === 1 &&
+            cell.rowSpan === 1 &&
+            cell.textContent.replace(/\s/g, "") === compactLabels[index]
+        )
+      );
+    });
   }
 
   function splitTableIntoColumns(table) {
@@ -527,11 +689,11 @@
     }
 
     const rows = Array.from(tableBody.rows);
-    const secondTable = table.cloneNode(false);
-    const secondTableBody = tableBody.cloneNode(false);
+    const secondTable = document.createElement("table");
+    const secondTableBody = secondTable.createTBody();
     const columns = document.createElement("div");
 
-    secondTable.append(table.tHead.cloneNode(true), secondTableBody);
+    secondTable.tHead = table.tHead.cloneNode(true);
     rows.slice(Math.ceil(rows.length / 2)).forEach((row) => {
       secondTableBody.append(row);
     });
@@ -547,42 +709,13 @@
     const container = document.createElement("div");
 
     container.className = "better-newkeys-table-scroll";
+    container.tabIndex = 0;
+    container.setAttribute("role", "region");
+    container.setAttribute("aria-label", "Latest keys");
     content.parentNode.insertBefore(container, content);
     container.append(content);
 
     return container;
-  }
-
-  function compareRowsByColumn(leftRow, rightRow, columnIndex, sortDirection) {
-    const leftValue = leftRow.cells[columnIndex]?.textContent.trim() ?? "";
-    const rightValue = rightRow.cells[columnIndex]?.textContent.trim() ?? "";
-
-    if (leftValue === rightValue) {
-      return 0;
-    }
-
-    if (!leftValue) {
-      return 1;
-    }
-
-    if (!rightValue) {
-      return -1;
-    }
-
-    const leftNumber = Number(leftValue);
-    const rightNumber = Number(rightValue);
-
-    if (Number.isFinite(leftNumber) && Number.isFinite(rightNumber)) {
-      return sortDirection * (leftNumber - rightNumber);
-    }
-
-    return (
-      sortDirection *
-      leftValue.localeCompare(rightValue, undefined, {
-        numeric: true,
-        sensitivity: "base",
-      })
-    );
   }
 
   function addTableSorting(tableColumns) {
@@ -598,95 +731,105 @@
       return;
     }
 
+    const collator = new Intl.Collator(undefined, { numeric: true });
+    const sortHeaders = [];
     let sortedColumnIndex = -1;
     let sortDirection = 1;
 
-    headers.forEach((headerRow) => {
-      Array.from(headerRow.cells).forEach((headerCell) => {
-        if (headerCell.classList.contains(ADDRESSED_COLUMN_CLASS)) {
-          return;
-        }
-
-        headerCell.tabIndex = 0;
-        headerCell.setAttribute("aria-sort", "none");
-        headerCell.title = `Sort by ${headerCell.textContent.trim()}`;
-      });
-    });
-
-    function sortRows(headerCell) {
-      const columnIndex = Array.from(headerCell.parentElement.cells).indexOf(
-        headerCell
-      );
-
+    function sortRows(columnIndex, isCount) {
       sortDirection = columnIndex === sortedColumnIndex ? -sortDirection : 1;
       sortedColumnIndex = columnIndex;
 
-      const rows = tables.flatMap((table) => Array.from(table.tBodies[0].rows));
-      rows.sort((leftRow, rightRow) =>
-        compareRowsByColumn(leftRow, rightRow, columnIndex, sortDirection)
+      const columns = headers[0].cells.length;
+      const rowGroups = tableBodies.map((body) =>
+        Array.from(body.rows, (row) => ({
+          row,
+          sortable:
+            row.cells.length === columns &&
+            Array.from(row.cells).every((cell) => cell.colSpan === 1)
+        }))
       );
+      const entries = rowGroups
+        .flat()
+        .filter(({ sortable }) => sortable)
+        .map(({ row }) => {
+          const text = row.cells[columnIndex].textContent.trim();
+          let value = text || null;
 
-      const firstColumnRowCount = Math.ceil(rows.length / 2);
-      rows.forEach((row, index) => {
-        tableBodies[index < firstColumnRowCount ? 0 : 1].append(row);
-      });
-
-      headers.forEach((headerRow) => {
-        Array.from(headerRow.cells).forEach((tableHeaderCell, index) => {
-          if (tableHeaderCell.classList.contains(ADDRESSED_COLUMN_CLASS)) {
-            return;
+          if (isCount && value !== null) {
+            const count = /^(?:\d+|\d{1,3}(?:[,\s]\d{3})+)$/.test(value)
+              ? Number(value.replace(/[,\s]/g, ""))
+              : NaN;
+            value = Number.isSafeInteger(count) ? count : null;
           }
 
-          tableHeaderCell.setAttribute(
-            "aria-sort",
-            index === sortedColumnIndex
-              ? sortDirection === 1
-                ? "ascending"
-                : "descending"
-              : "none"
-          );
+          return { row, value };
         });
+      entries.sort((left, right) => {
+        if (left.value === right.value) {
+          return 0;
+        }
+        if (left.value === null) {
+          return 1;
+        }
+        if (right.value === null) {
+          return -1;
+        }
+
+        const comparison = isCount
+          ? left.value - right.value
+          : collator.compare(left.value, right.value);
+        return sortDirection * comparison;
+      });
+
+      let sortedIndex = 0;
+      rowGroups.forEach((group, index) => {
+        const fragment = document.createDocumentFragment();
+        for (const { row, sortable } of group) {
+          fragment.append(sortable ? entries[sortedIndex++].row : row);
+        }
+        tableBodies[index].append(fragment);
+      });
+
+      sortHeaders.forEach(({ header, index, indicator }) => {
+        if (index === sortedColumnIndex) {
+          header.setAttribute(
+            "aria-sort",
+            sortDirection === 1 ? "ascending" : "descending"
+          );
+          indicator.textContent = sortDirection === 1 ? "▴" : "▾";
+        } else {
+          header.removeAttribute("aria-sort");
+          indicator.textContent = "";
+        }
       });
     }
 
-    tableColumns.addEventListener(
-      "click",
-      (event) => {
-        const headerCell = event.target.closest("thead th, thead td");
-
+    for (const headerRow of headers) {
+      for (const [index, header] of Array.from(headerRow.cells).entries()) {
+        const label = header.textContent.trim();
         if (
-          !headerCell ||
-          !tableColumns.contains(headerCell) ||
-          headerCell.classList.contains(ADDRESSED_COLUMN_CLASS)
+          header.classList.contains(ADDRESSED_COLUMN_CLASS) ||
+          label === "Editor"
         ) {
-          return;
+          continue;
         }
 
-        event.preventDefault();
-        event.stopImmediatePropagation();
-        sortRows(headerCell);
-      },
-      true
-    );
-
-    tableColumns.addEventListener("keydown", (event) => {
-      if (event.key !== "Enter" && event.key !== " ") {
-        return;
+        const button = document.createElement("button");
+        const indicator = document.createElement("span");
+        button.type = "button";
+        button.className = "better-newkeys-sort";
+        button.setAttribute("aria-label", `Sort by ${label}`);
+        indicator.setAttribute("aria-hidden", "true");
+        button.append(label, indicator);
+        header.replaceChildren(button);
+        button.addEventListener("click", (event) => {
+          event.stopPropagation();
+          sortRows(index, label === "Count");
+        });
+        sortHeaders.push({ header, index, indicator });
       }
-
-      const headerCell = event.target.closest("thead th, thead td");
-
-      if (
-        !headerCell ||
-        !tableColumns.contains(headerCell) ||
-        headerCell.classList.contains(ADDRESSED_COLUMN_CLASS)
-      ) {
-        return;
-      }
-
-      event.preventDefault();
-      sortRows(headerCell);
-    });
+    }
   }
 
   function addCredits(insertionPoint) {
@@ -709,13 +852,15 @@
     credits.append(
       "Created by: Jan Michel - ",
       originalSite,
-      " • BetterNewTags: Lumikeiju - ",
+      " • better-newkeys: Lumikeiju - ",
       updateSite
     );
     insertionPoint.after(credits);
   }
 
   function addStyles() {
+    const table = ".better-newkeys-table-scroll table";
+
     GM_addStyle(`
             @import url("https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible+Mono:wght@400;500;600;700&family=Atkinson+Hyperlegible+Next:wght@400;500;600;700&display=swap");
 
@@ -738,7 +883,7 @@
                 --better-newkeys-link: #176b8d;
                 --better-newkeys-link-hover: #0e5270;
                 --better-newkeys-link-decoration: #8ab4c4;
-                --better-newkeys-scrollbar: #8caaa0;
+                --better-newkeys-scrollbar: #637f72;
                 --better-newkeys-table-head-surface: #dcebe3;
                 --better-newkeys-table-head-ink: #173d2e;
                 --better-newkeys-table-head-line: #afc9bb;
@@ -749,7 +894,7 @@
                 --better-newkeys-editor-link-hover: #cae5d6;
                 --better-newkeys-control-line: #b9d2c4;
                 --better-newkeys-control-surface: #e8f3ed;
-                --better-newkeys-input-line: #9bbcaf;
+                --better-newkeys-input-line: #637f72;
                 --better-newkeys-label: #234738;
                 --better-newkeys-on-accent: #ffffff;
                 --better-newkeys-shadow: rgb(21 59 44 / 8%);
@@ -764,7 +909,6 @@
                 --better-newkeys-line: #3f564b;
                 --better-newkeys-surface: #1b2b24;
                 --better-newkeys-surface-alt: #21352d;
-                --better-newkeys-row-ink: #ffffff;
                 --better-newkeys-accent: #319b6d;
                 --better-newkeys-accent-strong: #58c793;
                 --better-newkeys-focus: #70d2f4;
@@ -788,7 +932,7 @@
                 --better-newkeys-editor-link-hover: #315d48;
                 --better-newkeys-control-line: #4c6b5b;
                 --better-newkeys-control-surface: #1d3429;
-                --better-newkeys-input-line: #59796a;
+                --better-newkeys-input-line: #6b8d7d;
                 --better-newkeys-label: #d4e8dc;
                 --better-newkeys-on-accent: #0e2419;
                 --better-newkeys-shadow: rgb(0 0 0 / 30%);
@@ -859,8 +1003,11 @@
             .better-newkeys-table-scroll {
                 max-width: 100%;
                 margin-top: 1rem;
-                overflow-x: auto;
-                scrollbar-color: var(--better-newkeys-scrollbar) transparent;
+            }
+
+            .better-newkeys-table-scroll:focus-visible {
+                outline: 3px solid var(--better-newkeys-focus);
+                outline-offset: -3px;
             }
 
             .better-newkeys-table-columns {
@@ -872,7 +1019,7 @@
                 min-width: 0;
             }
 
-            table {
+            ${table} {
                 width: 100%;
                 min-width: 0;
                 margin: 0;
@@ -886,51 +1033,56 @@
                 table-layout: fixed;
             }
 
-            :root[data-better-newkeys-table-font="atkinson-hyperlegible-mono"] table {
+            :root[data-better-newkeys-table-font="atkinson-hyperlegible-mono"] ${table} {
                 font-family: "Atkinson Hyperlegible Mono", monospace;
             }
 
-            table thead tr,
-            table td:last-child,
-            table td:last-child a {
-                font-family: "Atkinson Hyperlegible Next", sans-serif !important;
+            ${table} th,
+            ${table} td:nth-child(6) {
+                font-family: "Atkinson Hyperlegible Next", sans-serif;
             }
 
-            table tbody td:nth-child(3),
-            table tbody td:nth-child(4),
-            table tbody td:nth-child(5) {
-                font-family: "Atkinson Hyperlegible Mono", monospace !important;
+            ${table} td:nth-child(3),
+            ${table} td:nth-child(4),
+            ${table} td:nth-child(5) {
+                font-family: "Atkinson Hyperlegible Mono", monospace;
+                font-variant-numeric: tabular-nums;
+                white-space: nowrap;
             }
 
-            table thead tr {
+            ${table} th {
                 position: sticky;
                 top: 0;
                 z-index: 1;
                 background: var(--better-newkeys-table-head-surface);
                 color: var(--better-newkeys-table-head-ink);
+                border-bottom: 1px solid var(--better-newkeys-table-head-line);
                 font-size: 0.75rem;
                 letter-spacing: 0;
                 text-transform: uppercase;
                 white-space: nowrap;
             }
 
-            table thead tr > * {
-                border-bottom: 1px solid var(--better-newkeys-table-head-line);
-            }
-
-            .better-newkeys-table-columns table thead th,
-            .better-newkeys-table-columns table thead td {
+            .better-newkeys-sort {
+                display: inline-flex;
+                align-items: center;
+                gap: 0.25rem;
+                min-height: 1.5rem;
+                padding: 0;
+                border: 0;
+                color: inherit;
+                background: transparent;
+                font: inherit;
+                text-transform: inherit;
                 cursor: pointer;
             }
 
-            .better-newkeys-table-columns table thead th:focus-visible,
-            .better-newkeys-table-columns table thead td:focus-visible {
-                outline: 3px solid var(--better-newkeys-focus);
-                outline-offset: -3px;
+            .better-newkeys-sort:hover {
+                text-decoration: underline;
             }
 
-            table th,
-            table td {
+            ${table} th,
+            ${table} td {
                 height: var(--better-newkeys-row-height);
                 padding: 0.45rem 0.625rem;
                 border-right: 1px solid var(--better-newkeys-cell-line);
@@ -938,29 +1090,30 @@
                 vertical-align: middle;
             }
 
-            table th:last-child,
-            table td:last-child {
+            ${table} th:last-child,
+            ${table} td:last-child {
                 border-right: 0;
             }
 
-            table td {
+            ${table} tbody td {
                 border-bottom: 1px solid var(--better-newkeys-cell-bottom-line);
+                background: var(--better-newkeys-surface);
             }
 
-            table tr:nth-child(even) td {
+            ${table} tbody tr:nth-child(even) td {
                 background: var(--better-newkeys-surface-alt);
             }
 
-            table tbody tr:hover td {
+            ${table} tbody tr:hover td,
+            ${table} tbody tr:focus-within td {
                 background: var(--better-newkeys-row-hover);
             }
 
-            table tr:last-child td {
+            ${table} tbody tr:last-child td {
                 border-bottom: 0;
             }
 
-            table th.better-newkeys-addressed-column,
-            table td.better-newkeys-addressed-column {
+            ${table} .better-newkeys-addressed-column {
                 width: 2.5rem;
                 min-width: 2.5rem;
                 padding-right: 0.375rem;
@@ -969,66 +1122,50 @@
                 vertical-align: middle;
             }
 
-            .better-newkeys-table-columns table th.better-newkeys-addressed-column {
-                cursor: default;
-            }
-
-            table td.better-newkeys-addressed-column input[type="checkbox"] {
-                width: 1.125rem;
-                height: 1.125rem;
+            ${table} .better-newkeys-addressed-column input[type="checkbox"] {
+                width: 1.5rem;
+                height: 1.5rem;
                 margin: 0;
                 accent-color: var(--better-newkeys-accent);
                 cursor: pointer;
             }
 
-            table th:nth-child(2),
-            table td:nth-child(2) {
-                width: auto;
-            }
-
-            table th:nth-child(3),
-            table td:nth-child(3) {
+            ${table} th:nth-child(3) {
                 width: 4.5rem;
             }
 
-            table th:nth-child(4),
-            table td:nth-child(4),
-            table th:nth-child(5),
-            table td:nth-child(5) {
+            ${table} th:nth-child(4),
+            ${table} th:nth-child(5) {
                 width: 7rem;
             }
 
-            table th:nth-child(6),
-            table td:nth-child(6) {
-                width: 6rem;
-                min-width: 6rem;
+            ${table} th:nth-child(6) {
+                width: 8rem;
             }
 
-            table td:nth-child(2) {
-                font-weight: 700 !important;
-                overflow: hidden;
-                text-overflow: ellipsis;
-                white-space: nowrap;
+            ${table} td:nth-child(2) {
+                font-weight: 700;
+                overflow-wrap: anywhere;
             }
 
-            table td:nth-child(2) a {
-                font-weight: 700 !important;
+            ${table} td:nth-child(2) a {
+                color: var(--better-newkeys-link);
+                text-decoration: underline;
+                text-decoration-color: var(--better-newkeys-link-decoration);
             }
 
-            table td:nth-child(3),
-            table td:nth-child(4),
-            table td:nth-child(5) {
-                font-variant-numeric: tabular-nums;
-                white-space: nowrap;
+            ${table} td:nth-child(2) a:hover,
+            ${table} td:nth-child(2) a:focus-visible {
+                color: var(--better-newkeys-link-hover);
             }
 
-            table td:last-child {
-                white-space: nowrap;
-            }
-
-            table td:last-child a {
-                display: inline-block;
-                margin-right: 0.25rem;
+            ${table} td:nth-child(6) a {
+                display: inline-flex;
+                align-items: center;
+                justify-content: center;
+                min-width: 1.5rem;
+                min-height: 1.5rem;
+                margin-right: 0.125rem;
                 padding: 0.1rem 0.2rem;
                 border-radius: 3px;
                 color: var(--better-newkeys-editor-link);
@@ -1036,42 +1173,14 @@
                 text-decoration: none;
             }
 
-            table td:last-child a:hover,
-            table td:last-child a:focus-visible {
+            ${table} td:nth-child(6) a:hover,
+            ${table} td:nth-child(6) a:focus-visible {
                 background: var(--better-newkeys-editor-link-hover);
-            }
-
-            :root[data-better-newkeys-theme="dark"] table tbody tr,
-            :root[data-better-newkeys-theme="dark"] table tbody tr td {
-                background: var(--better-newkeys-surface) !important;
-                color: var(--better-newkeys-row-ink) !important;
-            }
-
-            :root[data-better-newkeys-theme="dark"] table tbody tr:nth-child(even),
-            :root[data-better-newkeys-theme="dark"] table tbody tr:nth-child(even) td {
-                background: var(--better-newkeys-surface-alt) !important;
-            }
-
-            :root[data-better-newkeys-theme="dark"] table tbody tr:hover,
-            :root[data-better-newkeys-theme="dark"] table tbody tr:hover td {
-                background: var(--better-newkeys-row-hover) !important;
-            }
-
-            :root[data-better-newkeys-theme="dark"] table thead tr,
-            :root[data-better-newkeys-theme="dark"] table thead tr > * {
-                background: var(--better-newkeys-table-head-surface) !important;
-                color: var(--better-newkeys-row-ink) !important;
-            }
-
-            :root[data-better-newkeys-theme="dark"] table tbody tr td a,
-            :root[data-better-newkeys-theme="dark"] table tbody tr td a:hover,
-            :root[data-better-newkeys-theme="dark"] table tbody tr td a:focus-visible {
-                color: var(--better-newkeys-row-ink) !important;
             }
 
             #${CONTROL_ID} {
                 display: grid;
-                grid-template-columns: auto minmax(18rem, 1fr) auto auto;
+                grid-template-columns: minmax(0, auto) minmax(14rem, 1fr) auto auto;
                 align-items: center;
                 gap: 0.75rem 1rem;
                 margin: 1.5rem 0 0;
@@ -1132,6 +1241,7 @@
                 display: inline-flex;
                 align-items: center;
                 gap: 0.5rem;
+                min-height: 1.5rem;
                 cursor: pointer;
                 text-transform: none;
                 white-space: nowrap;
@@ -1175,6 +1285,7 @@
                 grid-column: 2 / -1;
                 color: var(--better-newkeys-muted);
                 font-size: 0.8125rem;
+                overflow-wrap: anywhere;
             }
 
             #${CREDITS_ID} {
@@ -1185,32 +1296,18 @@
                 font-size: 0.8125rem;
             }
 
-            @media (max-width: 560px) {
-                body {
-                    max-width: none;
-                    padding-right: 0.5rem;
-                    padding-left: 0.5rem;
-                    padding-top: 1.5rem;
+            @media (max-width: 37rem) {
+                .better-newkeys-table-scroll {
+                    overflow-x: auto;
+                    scrollbar-color: var(--better-newkeys-scrollbar) transparent;
                 }
 
-                h1 {
-                    font-size: 1.5rem;
+                ${table} {
+                    min-width: 34rem;
                 }
+            }
 
-                table {
-                    font-size: 0.8125rem;
-                    min-width: 44rem;
-                }
-
-                table th,
-                table td {
-                    padding: 0.4rem;
-                }
-
-                table td:nth-child(2) {
-                    width: auto;
-                }
-
+            @media (max-width: 52rem) {
                 #${CONTROL_ID} {
                     grid-template-columns: minmax(0, 1fr) auto;
                     gap: 0.75rem;
@@ -1231,10 +1328,47 @@
                 }
             }
 
+            @media (max-width: 560px) {
+                body {
+                    padding: 1.5rem 0.5rem 4rem;
+                }
+
+                h1 {
+                    font-size: 1.5rem;
+                }
+
+                ${table} {
+                    font-size: 0.8125rem;
+                }
+
+                ${table} th,
+                ${table} td {
+                    padding: 0.4rem;
+                }
+            }
+
             @media (max-width: 86rem) {
                 .better-newkeys-table-columns {
                     grid-template-columns: minmax(0, 1fr);
                     min-width: 0;
+                }
+            }
+
+            @media (prefers-reduced-motion: reduce) {
+                #${CONTROL_ID} .better-newkeys-appearance-toggle input::before {
+                    transition: none;
+                }
+            }
+
+            @media (forced-colors: active) {
+                #${CONTROL_ID} .better-newkeys-appearance-toggle input {
+                    appearance: auto;
+                    width: 1.25rem;
+                    height: 1.25rem;
+                }
+
+                #${CONTROL_ID} .better-newkeys-appearance-toggle input::before {
+                    content: none;
                 }
             }
         `);
@@ -1246,25 +1380,36 @@
     return;
   }
 
-  const savedServer = getSavedServer();
-  const savedTheme = getSavedTheme();
-  const savedMonospace = getSavedMonospace();
-  const addressedKeys = getAddressedKeys();
-  applyTheme(savedTheme);
-  applyTableFont(savedMonospace);
+  if (!document.querySelector('meta[name="viewport" i]')) {
+    const viewport = document.createElement("meta");
+    viewport.name = "viewport";
+    viewport.content = "width=device-width, initial-scale=1";
+    document.head.append(viewport);
+  }
+  if (!table.tBodies.length) {
+    table.createTBody();
+  }
+
+  const settings = getSavedSettings();
+  const status = {
+    output: document.createElement("output"),
+    message: document.createElement("span"),
+    serverNotice: document.createElement("span")
+  };
+  status.output.className = "better-newkeys-status";
+  status.output.setAttribute("aria-live", "polite");
+  status.output.append(status.message, " ", status.serverNotice);
+
+  applyTheme(settings.theme);
+  applyTableFont(settings.monospace);
   addStyles();
   fixTableHeaders(table);
-  addAddressedCheckboxes(table, addressedKeys);
+  addAddressedCheckboxes(table, status.message);
+  upgradePublicLinks(table);
+  labelEditorLinks(table);
   const tableColumns = splitTableIntoColumns(table);
   const tableContainer = addTableScrollContainer(tableColumns);
   addTableSorting(tableColumns);
-  addServerControl(
-    tableContainer,
-    savedServer,
-    savedTheme,
-    savedMonospace,
-    tableContainer
-  );
-  rewriteEditorLinks(tableContainer, savedServer);
+  addServerControl(tableContainer, settings, status);
   addCredits(tableContainer);
 })();

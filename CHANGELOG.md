@@ -4,6 +4,23 @@
 
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) · [Semantic Versioning](https://semver.org/) · [Conventional Commits](https://www.conventionalcommits.org/).
 
+## Better NewKeys [v1.7.4] (2026-12-29/)
+
+### Fixed
+
+- Prevented tabs from overwriting review marks, preserved existing marks on upgrade, and kept whitespace-distinct keys separate.
+- Fixed Overpass URL handling for JOSM and Level0, preserved nested query parameters, and showed Level0 fallback after reload.
+- Kept the page usable when storage notifications failed and restored controls after failed saves.
+
+### Changed
+
+- Improved keyboard sorting and narrow-screen layout, and enlarged review and editor controls.
+- Upgraded Taginfo and Overpass Turbo links to HTTPS.
+
+### Tests
+
+- Added headless browser regression coverage for review marks, editor links, settings, and sorting.
+
 ## v1.1.0 (2026-12-06)
 
 ### Changed
