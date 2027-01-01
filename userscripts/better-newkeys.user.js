@@ -3,13 +3,18 @@
 // ==UserScript==
 // @name         better-newkeys
 // @namespace    https://github.com/Lumikeiju/openstreetmap
-// @version      1.7.4
-// @description  Choose the Overpass server, theme, table font, and addressed keys on OSM Latest Keys.
+// @version      1.8.1
+// @description  Review OSM Latest Keys, open single-use keys on OpenStreetMap, and customize the Overpass server, theme, and table font.
 // @match        https://osm.janmichel.eu/taginfo/newkeys.htm
+// @resource     josm https://raw.githubusercontent.com/JOSM/josm/388405176a6a57d281e57b7fee91fe8b6a05f6eb/resources/images/logo_32x32x32.png
+// @resource     turbo https://raw.githubusercontent.com/tyrasd/overpass-turbo/10eb73f8dddfb7a4430c0fd606529845733cfc03/turbo.svg
+// @resource     osm https://raw.githubusercontent.com/openstreetmap/openstreetmap-website/4cd0ab0e76027b3d7d831db59d72db91227a4c43/app/assets/favicons/favicon-32x32.png
 // @grant        GM_addStyle
+// @grant        GM_getResourceURL
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_addValueChangeListener
+// @grant        GM_openInTab
 // @run-at       document-idle
 // @noframes
 // ==/UserScript==
@@ -36,11 +41,10 @@
   const ADDRESSED_SAVE_ERROR = "Could not save the addressed mark. Try again.";
   const CREDITS_ID = "better-newkeys-credits";
   const COLUMN_LABELS = ["Key", "Count", "First Seen", "Last Seen", "Editor"];
-  const EDITOR_LABELS = new Map([
-    ["L", "Level0"],
-    ["T", "Taginfo"],
-    ["J", "JOSM"],
-    ["O", "Overpass Turbo"]
+  const EDITORS = new Map([
+    ["L", { name: "Level0", icon: "level0" }],
+    ["J", { name: "JOSM", icon: "josm" }],
+    ["O", { name: "Overpass Turbo", icon: "turbo" }]
   ]);
   const LEVEL0_HOST = "level0.osmz.ru";
   const INTERPRETER_PATH = "/api/interpreter";
@@ -347,11 +351,16 @@
         }
 
         const shortcut = match[1];
-        link.textContent = shortcut;
-        const editor = EDITOR_LABELS.get(shortcut);
+        if (shortcut === "T") {
+          link.remove();
+          continue;
+        }
+        const editor = EDITORS.get(shortcut);
         if (editor) {
-          link.setAttribute("aria-label", `${shortcut} (${editor})`);
-          link.title ||= editor;
+          link.replaceChildren();
+          link.dataset.betterNewkeysIcon = editor.icon;
+          link.setAttribute("aria-label", editor.name);
+          link.title = editor.name;
         }
       }
     }
@@ -371,7 +380,7 @@
         toggle.checked = !toggle.checked;
       }
     });
-    label.append(toggle, text);
+    label.append(text, toggle);
     return label;
   }
 
@@ -385,7 +394,8 @@
     form.id = CONTROL_ID;
 
     label.htmlFor = "better-newkeys-overpass-server-input";
-    label.textContent = "Overpass server for JOSM and Level0";
+    label.textContent = "Overpass server";
+    label.title = "Used for OpenStreetMap lookups, JOSM, and Level0";
 
     input.id = "better-newkeys-overpass-server-input";
     input.type = "text";
@@ -399,6 +409,8 @@
     saveButton.textContent = "Save";
 
     appearanceToggles.className = "better-newkeys-appearance-toggles";
+    appearanceToggles.setAttribute("role", "group");
+    appearanceToggles.setAttribute("aria-label", "Appearance");
     appearanceToggles.append(
       createAppearanceToggle(
         THEME_TOGGLE_ID,
@@ -478,6 +490,7 @@
         return;
       }
 
+      settings.server = server;
       input.value = server;
       applyServer(server, true);
     });
@@ -574,7 +587,83 @@
     return refreshOnFocus;
   }
 
-  function addAddressedCheckboxes(table, message) {
+  async function findSingleElement(server, key) {
+    const endpoint = getServerInterpreter(server);
+    // A second match means the count is stale. Only count objects with the key.
+    endpoint.searchParams.set(
+      "data",
+      `[out:json][timeout:15];nwr[${JSON.stringify(key)}];out ids 2;`
+    );
+    const response = await fetch(endpoint.href, {
+      credentials: "omit",
+      signal: AbortSignal.timeout(20000)
+    });
+    if (!response.ok) {
+      throw new Error("Overpass request failed");
+    }
+    const { elements, remark } = await response.json();
+    if (remark || !Array.isArray(elements)) {
+      throw new Error("Incomplete Overpass response");
+    }
+    if (elements.length !== 1) {
+      return null;
+    }
+    const { type, id } = elements[0];
+    if (
+      !["node", "way", "relation"].includes(type) ||
+      !Number.isSafeInteger(id) ||
+      id <= 0
+    ) {
+      throw new Error("Invalid OSM element");
+    }
+    return `https://www.openstreetmap.org/${type}/${id}`;
+  }
+
+  function addElementButton(editorCell, key, settings) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.dataset.betterNewkeysIcon = "osm";
+    button.title = "Open the element on OpenStreetMap in a new tab";
+    button.setAttribute(
+      "aria-label",
+      `Open the element using ${key} on OpenStreetMap in a new tab`
+    );
+    editorCell.append(button);
+
+    let status;
+    async function openElement(event) {
+      if (event.button > 1 || button.hasAttribute("aria-busy")) {
+        return;
+      }
+      if (!status) {
+        status = document.createElement("span");
+        status.className = "better-newkeys-lookup-status";
+        status.setAttribute("role", "status");
+        editorCell.append(status);
+      }
+      button.setAttribute("aria-busy", "true");
+      status.textContent = "Looking up…";
+      try {
+        const url = await findSingleElement(settings.server, key);
+        if (!url) {
+          status.textContent = "No unique match";
+          return;
+        }
+        GM_openInTab(url, {
+          active: !event.ctrlKey && !event.metaKey && event.button !== 1
+        });
+        status.textContent = "";
+      } catch {
+        status.textContent = "Lookup failed. Try again.";
+      } finally {
+        button.removeAttribute("aria-busy");
+      }
+    }
+    button.addEventListener("click", openElement);
+    button.addEventListener("auxclick", openElement);
+  }
+
+  function addRowControls(table, message, settings) {
     const headerRow = table.tHead?.rows[0];
     const tableBody = table.tBodies[0];
 
@@ -611,6 +700,10 @@
       const key = keyLink?.textContent ?? keyCell.textContent;
       if (!key || (!keyLink && !key.trim())) {
         return;
+      }
+
+      if (row.cells[2].textContent.trim() === "1") {
+        addElementButton(row.cells[5], key, settings);
       }
 
       const checkbox = document.createElement("input");
@@ -858,6 +951,21 @@
     insertionPoint.after(credits);
   }
 
+  function resourceIconStyle(name, fallback) {
+    let url;
+    try {
+      url = GM_getResourceURL(name);
+    } catch {
+      // Keep the shortcut usable if the userscript manager has no cached icon.
+    }
+    if (!url) {
+      return `content: "${fallback}"; width: auto; height: auto; font-weight: 700;`;
+    }
+    return name === "turbo"
+      ? `background-color: currentColor; mask: url("${url}") center / contain no-repeat;`
+      : `background-image: url("${url}");`;
+  }
+
   function addStyles() {
     const table = ".better-newkeys-table-scroll table";
 
@@ -892,8 +1000,6 @@
                 --better-newkeys-row-hover: #e2f1e9;
                 --better-newkeys-editor-link: #195c45;
                 --better-newkeys-editor-link-hover: #cae5d6;
-                --better-newkeys-control-line: #b9d2c4;
-                --better-newkeys-control-surface: #e8f3ed;
                 --better-newkeys-input-line: #637f72;
                 --better-newkeys-label: #234738;
                 --better-newkeys-on-accent: #ffffff;
@@ -930,8 +1036,6 @@
                 --better-newkeys-row-hover: #294b3d;
                 --better-newkeys-editor-link: #9bd7b9;
                 --better-newkeys-editor-link-hover: #315d48;
-                --better-newkeys-control-line: #4c6b5b;
-                --better-newkeys-control-surface: #1d3429;
                 --better-newkeys-input-line: #6b8d7d;
                 --better-newkeys-label: #d4e8dc;
                 --better-newkeys-on-accent: #0e2419;
@@ -1143,142 +1247,207 @@
                 width: 8rem;
             }
 
+            ${table} td:nth-child(6) {
+                padding-inline: 0.375rem;
+            }
+
             ${table} td:nth-child(2) {
                 font-weight: 700;
                 overflow-wrap: anywhere;
             }
 
             ${table} td:nth-child(2) a {
-                color: var(--better-newkeys-link);
-                text-decoration: underline;
-                text-decoration-color: var(--better-newkeys-link-decoration);
+                color: inherit;
+                text-decoration: none;
             }
 
             ${table} td:nth-child(2) a:hover,
             ${table} td:nth-child(2) a:focus-visible {
                 color: var(--better-newkeys-link-hover);
+                text-decoration: underline;
             }
 
-            ${table} td:nth-child(6) a {
+            ${table} button[data-better-newkeys-icon] {
+                border: 0;
+                background: transparent;
+                font: inherit;
+                cursor: pointer;
+            }
+
+            ${table} button[data-better-newkeys-icon][aria-busy] {
+                cursor: progress;
+            }
+
+            .better-newkeys-lookup-status {
+                display: block;
+                color: var(--better-newkeys-muted);
+                font-size: 0.8125rem;
+            }
+
+            ${table} td:nth-child(6) [data-better-newkeys-icon] {
                 display: inline-flex;
                 align-items: center;
                 justify-content: center;
-                min-width: 1.5rem;
-                min-height: 1.5rem;
-                margin-right: 0.125rem;
-                padding: 0.1rem 0.2rem;
+                vertical-align: middle;
+                width: 1.625rem;
+                height: 1.75rem;
+                padding: 0;
                 border-radius: 3px;
                 color: var(--better-newkeys-editor-link);
-                font-weight: 700;
                 text-decoration: none;
             }
 
-            ${table} td:nth-child(6) a:hover,
-            ${table} td:nth-child(6) a:focus-visible {
+            ${table} a[data-better-newkeys-icon] {
+                margin-right: 0.125rem;
+            }
+
+            ${table} [data-better-newkeys-icon]:hover,
+            ${table} [data-better-newkeys-icon]:focus-visible {
                 background: var(--better-newkeys-editor-link-hover);
+            }
+
+            [data-better-newkeys-icon]::before {
+                content: "";
+                width: 1.125rem;
+                height: 1.125rem;
+                background-size: contain;
+                background-repeat: no-repeat;
+            }
+
+            /* Level0 has no favicon. Use a text editor window for it. */
+            [data-better-newkeys-icon="level0"]::before {
+                background-color: currentColor;
+                mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='1' y='2' width='18' height='16' rx='2'/%3E%3Cpath d='m5 7 3 3-3 3m5 0h4'/%3E%3C/svg%3E") center / contain no-repeat;
+            }
+
+            [data-better-newkeys-icon="josm"]::before {
+                ${resourceIconStyle("josm", "J")}
+            }
+
+            [data-better-newkeys-icon="turbo"]::before {
+                ${resourceIconStyle("turbo", "O")}
+            }
+
+            [data-better-newkeys-icon="osm"]::before {
+                ${resourceIconStyle("osm", "OSM")}
             }
 
             #${CONTROL_ID} {
                 display: grid;
-                grid-template-columns: minmax(0, auto) minmax(14rem, 1fr) auto auto;
+                grid-template-columns: max-content minmax(0, 50%) max-content 1fr;
                 align-items: center;
-                gap: 0.75rem 1rem;
+                column-gap: 0.5rem;
                 margin: 1.5rem 0 0;
-                padding: 1.25rem 1.5rem;
-                border: 1px solid var(--better-newkeys-control-line);
-                border-radius: 6px;
-                background: var(--better-newkeys-control-surface);
+                padding: 0.875rem 1.125rem;
+                border: 1px solid var(--better-newkeys-line);
+                border-radius: 0.625rem;
+                background: var(--better-newkeys-surface);
                 box-shadow: 0 1px 2px var(--better-newkeys-control-shadow);
+            }
+
+            #${CONTROL_ID} label {
+                display: inline-flex;
+                align-items: center;
+                gap: 0.625rem;
+                color: var(--better-newkeys-label);
+                font-size: 0.875rem;
+                font-weight: 600;
+            }
+
+            #${CONTROL_ID} > label {
+                margin-right: 0.375rem;
+                font-weight: 700;
+            }
+
+            #${CONTROL_ID} > label::before {
+                content: "";
+                width: 1.125rem;
+                height: 1.125rem;
+                background: var(--better-newkeys-editor-link);
+                mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none' stroke='black' stroke-width='1.6' stroke-linecap='round'%3E%3Crect x='1.5' y='2' width='17' height='6.5' rx='2'/%3E%3Crect x='1.5' y='11.5' width='17' height='6.5' rx='2'/%3E%3Cpath d='M5 5.25h.5M5 14.75h.5'/%3E%3C/svg%3E") center / contain no-repeat;
             }
 
             #${CONTROL_ID} > input,
             #${CONTROL_ID} > button {
-                box-sizing: border-box;
+                min-height: 2.5rem;
+                border-radius: 0.4375rem;
                 font: inherit;
             }
 
             #${CONTROL_ID} > input {
                 min-width: 0;
-                min-height: 2.5rem;
-                padding: 0.5rem 0.625rem;
+                padding: 0.4375rem 0.75rem;
                 border: 1px solid var(--better-newkeys-input-line);
-                border-radius: 4px;
                 color: var(--better-newkeys-ink);
-                background: var(--better-newkeys-surface);
+                background: var(--better-newkeys-page);
             }
 
             #${CONTROL_ID} button {
-                min-height: 2.5rem;
-                padding: 0.5rem 0.875rem;
-                border: 1px solid var(--better-newkeys-accent-strong);
-                border-radius: 4px;
+                padding: 0.4375rem 1.125rem;
+                border: 1px solid transparent;
                 color: var(--better-newkeys-on-accent);
                 background: var(--better-newkeys-accent);
                 font-weight: 700;
                 cursor: pointer;
             }
 
-            #${CONTROL_ID} button:hover {
+            #${CONTROL_ID} button:hover,
+            #${CONTROL_ID} button:focus-visible {
                 background: var(--better-newkeys-accent-strong);
             }
 
-            #${CONTROL_ID} label {
-                color: var(--better-newkeys-label);
-                font-size: 0.8125rem;
-                font-weight: 700;
-                letter-spacing: 0;
-                text-transform: uppercase;
-            }
-
             #${CONTROL_ID} .better-newkeys-appearance-toggles {
-                display: inline-flex;
-                flex-direction: column;
-                align-items: flex-start;
-                gap: 0.5rem;
+                display: flex;
+                justify-self: end;
+                gap: 1.5rem;
+                margin-left: 0.75rem;
+                padding-left: 1.25rem;
+                border-left: 1px solid var(--better-newkeys-line);
             }
 
             #${CONTROL_ID} .better-newkeys-appearance-toggle {
-                display: inline-flex;
-                align-items: center;
-                gap: 0.5rem;
-                min-height: 1.5rem;
+                min-height: 2.25rem;
                 cursor: pointer;
-                text-transform: none;
                 white-space: nowrap;
             }
 
             #${CONTROL_ID} .better-newkeys-appearance-toggle input {
                 appearance: none;
-                width: 2.5rem;
-                height: 1.375rem;
+                flex: none;
+                width: 2.25rem;
+                height: 1.25rem;
                 margin: 0;
+                padding: 0.125rem;
                 border: 1px solid var(--better-newkeys-input-line);
                 border-radius: 999px;
-                background: var(--better-newkeys-surface);
+                background: var(--better-newkeys-surface-alt);
                 cursor: pointer;
-                position: relative;
+                transition: background-color 150ms ease;
             }
 
             #${CONTROL_ID} .better-newkeys-appearance-toggle input::before {
                 content: "";
-                position: absolute;
-                top: 0.125rem;
-                left: 0.125rem;
+                display: block;
                 width: 0.875rem;
                 height: 0.875rem;
                 border-radius: 50%;
                 background: var(--better-newkeys-muted);
-                transition: transform 150ms ease, background 150ms ease;
+                transition: transform 150ms ease;
             }
 
             #${CONTROL_ID} .better-newkeys-appearance-toggle input:checked {
-                border-color: var(--better-newkeys-accent-strong);
+                border-color: var(--better-newkeys-accent);
                 background: var(--better-newkeys-accent);
             }
 
             #${CONTROL_ID} .better-newkeys-appearance-toggle input:checked::before {
-                background: var(--better-newkeys-on-accent);
-                transform: translateX(1.125rem);
+                background: white;
+                box-shadow: 0 1px 2px rgb(0 0 0 / 25%);
+                transform: translateX(1rem);
+            }
+
+            #${CONTROL_ID} .better-newkeys-appearance-toggle:hover input {
+                box-shadow: 0 0 0 4px var(--better-newkeys-row-hover);
             }
 
             #${CONTROL_ID} .better-newkeys-status {
@@ -1286,6 +1455,10 @@
                 color: var(--better-newkeys-muted);
                 font-size: 0.8125rem;
                 overflow-wrap: anywhere;
+            }
+
+            #${CONTROL_ID} .better-newkeys-status:has(span:not(:empty)) {
+                margin-top: 0.5rem;
             }
 
             #${CREDITS_ID} {
@@ -1309,22 +1482,44 @@
 
             @media (max-width: 52rem) {
                 #${CONTROL_ID} {
-                    grid-template-columns: minmax(0, 1fr) auto;
-                    gap: 0.75rem;
-                    padding: 1.125rem 1rem;
-                }
-
-                #${CONTROL_ID} label {
-                    grid-column: 1 / -1;
+                    grid-template-columns: max-content minmax(0, 1fr) max-content;
+                    padding: 0.875rem 1rem 0.625rem;
                 }
 
                 #${CONTROL_ID} .better-newkeys-appearance-toggles {
                     grid-column: 1 / -1;
-                    justify-self: end;
+                    justify-self: stretch;
+                    flex-wrap: wrap;
+                    margin: 0.75rem 0 0;
+                    padding: 0.375rem 0 0;
+                    border-left: 0;
+                    border-top: 1px solid var(--better-newkeys-line);
                 }
 
                 #${CONTROL_ID} .better-newkeys-status {
                     grid-column: 1 / -1;
+                    grid-row: 2;
+                }
+            }
+
+            @media (max-width: 34rem) {
+                #${CONTROL_ID} {
+                    grid-template-columns: minmax(0, 1fr) max-content;
+                    padding-inline: 0.75rem;
+                }
+
+                #${CONTROL_ID} > label {
+                    grid-column: 1 / -1;
+                    margin: 0 0 0.5rem;
+                }
+
+                #${CONTROL_ID} .better-newkeys-appearance-toggles {
+                    justify-content: space-between;
+                    gap: 0 0.75rem;
+                }
+
+                #${CONTROL_ID} .better-newkeys-status {
+                    grid-row: 3;
                 }
             }
 
@@ -1355,6 +1550,7 @@
             }
 
             @media (prefers-reduced-motion: reduce) {
+                #${CONTROL_ID} .better-newkeys-appearance-toggle input,
                 #${CONTROL_ID} .better-newkeys-appearance-toggle input::before {
                     transition: none;
                 }
@@ -1365,6 +1561,7 @@
                     appearance: auto;
                     width: 1.25rem;
                     height: 1.25rem;
+                    padding: 0;
                 }
 
                 #${CONTROL_ID} .better-newkeys-appearance-toggle input::before {
@@ -1404,7 +1601,7 @@
   applyTableFont(settings.monospace);
   addStyles();
   fixTableHeaders(table);
-  addAddressedCheckboxes(table, status.message);
+  addRowControls(table, status.message, settings);
   upgradePublicLinks(table);
   labelEditorLinks(table);
   const tableColumns = splitTableIntoColumns(table);
