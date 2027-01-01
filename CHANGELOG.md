@@ -4,6 +4,23 @@
 
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) · [Semantic Versioning](https://semver.org/) · [Conventional Commits](https://www.conventionalcommits.org/).
 
+## Better NewKeys [v1.8.1] (2026-12-30)
+
+### Changed
+
+- Made the Overpass server controls more compact and placed the Dark mode and Monospace switches side by side.
+
+## Better NewKeys [v1.8.0] (2026-12-29)
+
+### Added
+
+- Added an OpenStreetMap shortcut for keys with one use and checked for a unique Overpass match before opening the element.
+
+### Changed
+
+- Replaced editor letters with icons and added tooltips and accessible names.
+- Removed the duplicate Taginfo shortcut and muted key links until hover or keyboard focus.
+
 ## Better NewKeys [v1.7.4] (2026-12-29/)
 
 ### Fixed

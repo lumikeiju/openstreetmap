@@ -11,15 +11,17 @@ const path = require("node:path");
 const { test } = require("node:test");
 const { pathToFileURL } = require("node:url");
 
-// Run the installable script against a synthetic Latest Keys page. Mock only
-// userscript storage and CSS loading so the browser exercises the real DOM.
-function checkUserscript(source) {
+// Exercise the real DOM and styles without making requests or opening tabs.
+async function checkUserscript(source) {
   const result = document.querySelector("output");
   const values = new Map([
     ["addressed-keys", ["old:key"]],
     ["overpass-server", "https://api.openstreetmap.fr/oapi/"],
   ]);
   const listeners = new Map();
+  const requests = [];
+  const tabs = [];
+  let response;
   let rejectedKey;
   const level0 = "https://level0.osmz.ru/";
   const originalQuery = "[out:xml];node[\"example\"];out meta;";
@@ -33,8 +35,9 @@ function checkUserscript(source) {
     }
   }
 
-  function openPage({ watchStorage = true } = {}) {
+  function openPage({ watchStorage = true, iconsAvailable = true, width = 900 } = {}) {
     const frame = document.createElement("iframe");
+    frame.width = width;
     document.body.append(frame);
     const win = frame.contentWindow;
     const doc = frame.contentDocument;
@@ -44,13 +47,14 @@ function checkUserscript(source) {
       <table class="table-sort">
         <thead><tr><th>Key<th>Count<th>FirstSeen<th>LastSeen<th>Editor</thead>
         <tbody>
-          <tr><td>old:key<td>1<td>2026-01-01<td><td>
-            <a href="${level0}?url=${encodeURIComponent(validEndpoint)}">(L)</a>
-            <a href="${legacyJosm}" target="hI">(J)</a>
+          <tr><td><a href="http://taginfo.openstreetmap.org/keys/old:key">old:key</a><td>1<td>2026-01-01<td><td>
+            <a href="${level0}?url=${encodeURIComponent(validEndpoint)}">(L)</a><a href="http://taginfo.openstreetmap.org/keys/old:key">&nbsp;(T)</a><a href="${legacyJosm}" target="hI">&nbsp;(J)</a><a href="http://overpass-turbo.eu/?Q=example">&nbsp;(O)</a>
           <tr><td>new:key<td>2<td>2026-01-02<td><td>
             <a id="direct-josm" href="http://localhost:8111/import?url=${interpreter}?data=example&amp;url=secondary">(J)</a>
           <tr><td><a href="https://taginfo.openstreetmap.org/keys/new:key%20">new:key </a><td>10<td>2026-01-02<td><td>
+            <a href="https://taginfo.openstreetmap.org/keys/new:key%20">(T)</a>
           <tr><td>new:key<td>2<td>2026-01-02<td><td>
+          <tr><td><a href="https://taginfo.openstreetmap.org/keys/a%22%5Cb%20">a&quot;\\b </a><td>1<td>2026-01-02<td><td>
           <tr><td>invalid:key<td><td>2026-01-02<td><td>
             <a id="invalid-level0" href="${level0}?url=${encodeURIComponent(invalidEndpoint)}">(L)</a>
             <a id="invalid-josm" href="${legacyJosm}">(J)</a>
@@ -60,7 +64,22 @@ function checkUserscript(source) {
     doc.write(markup);
     doc.close();
 
-    win.GM_addStyle = () => {};
+    win.GM_addStyle = (css) => {
+      const style = doc.createElement("style");
+      style.textContent = css.replace(/@import .*/g, "");
+      doc.head.append(style);
+    };
+    win.GM_getResourceURL = (name) => {
+      if (!iconsAvailable) {
+        throw new Error("Icon unavailable");
+      }
+      return `data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' id='${name}'/%3E`;
+    };
+    win.GM_openInTab = (url, options) => tabs.push({ url, ...options });
+    win.fetch = async (url) => {
+      requests.push(new URL(url));
+      return { ok: response !== null, json: async () => response };
+    };
     win.GM_getValue = (key, fallback) =>
       values.has(key) ? values.get(key) : fallback;
     win.GM_addValueChangeListener = (key, listener) => {
@@ -102,9 +121,106 @@ function checkUserscript(source) {
     input.form.requestSubmit();
   }
 
+  function checkSettingsLayout(doc, narrow) {
+    const input = doc.querySelector("#better-newkeys-overpass-server-input");
+    const form = input.form;
+    const save = form.querySelector('button[type="submit"]');
+    const switches = [...form.querySelectorAll('[role="switch"]')];
+    const [theme, font] = switches.map((item) => item.getBoundingClientRect());
+    const field = input.getBoundingClientRect();
+    check(
+      form.scrollWidth <= form.clientWidth &&
+        form.getBoundingClientRect().right <= doc.documentElement.clientWidth &&
+        field.top === save.getBoundingClientRect().top,
+      "The server field and Save button should share a row without overflow"
+    );
+    check(
+      switches.every((item) => item.labels[0].textContent.trim()) &&
+        theme.top === font.top &&
+        (narrow ? theme.top >= field.bottom : theme.bottom <= field.bottom),
+      "Both labeled switches should stay together and move below the field on narrow screens"
+    );
+  }
+
+  function lookup(button, data) {
+    response = data;
+    button.click();
+    check(button.getAttribute("aria-busy") === "true", "Lookup should start on click");
+    return new Promise((resolve) => {
+      const observer = new MutationObserver(() => {
+        if (!button.hasAttribute("aria-busy")) {
+          observer.disconnect();
+          resolve();
+        }
+      });
+      observer.observe(button, { attributes: true });
+    });
+  }
+
   try {
     const first = openPage();
-    const second = openPage();
+    checkSettingsLayout(first, false);
+    const second = openPage({ iconsAvailable: false });
+    const row = checkbox(first, "old:key").closest("tr");
+    const key = row.cells[1].querySelector("a");
+    const editor = row.cells[5];
+    const osm = editor.querySelector("button");
+    const icons = [...editor.querySelectorAll("[data-better-newkeys-icon]")];
+    const styles = (node, pseudo) => first.defaultView.getComputedStyle(node, pseudo);
+    const fallback = second.querySelector('button[data-better-newkeys-icon="osm"]');
+    check(
+      second.defaultView.getComputedStyle(fallback, "::before").content.includes("OSM"),
+      "Missing icon resources should leave the shortcut visible"
+    );
+    check(
+      key.href === "https://taginfo.openstreetmap.org/keys/old:key" &&
+        styles(key).color === styles(row.cells[1]).color &&
+        styles(key).textDecorationLine === "none" &&
+        !first.querySelector('td:nth-child(6) a[href*="taginfo"]'),
+      "Only the muted key name should link to Taginfo"
+    );
+    check(
+      icons.map((icon) => icon.dataset.betterNewkeysIcon).join() === "level0,josm,turbo,osm" &&
+        icons.every((icon) => {
+          const image = styles(icon, "::before");
+          return icon.title && icon.getAttribute("aria-label") && !icon.textContent &&
+            (image.maskImage !== "none" || image.backgroundImage !== "none");
+        }) &&
+        icons[2].href === "https://overpass-turbo.eu/?Q=example" &&
+        icons[0].offsetTop === osm.offsetTop,
+      "Labeled editor icons should fit on one line and keep the Turbo URL"
+    );
+    check(
+      !requests.length && first.querySelectorAll("tbody button").length === 2 &&
+        [...first.querySelectorAll("tbody button")].every((button) =>
+          button.closest("tr").cells[2].textContent === "1"),
+      "Only single-use rows should offer OSM, without any automatic lookups"
+    );
+    const pending = lookup(osm, { elements: [{ type: "way", id: 123 }] });
+    osm.click();
+    await pending;
+    check(
+      requests.length === 1 && requests[0].host === "api.openstreetmap.fr" &&
+        requests[0].pathname === "/oapi/interpreter" &&
+        requests[0].searchParams.get("data") === '[out:json][timeout:15];nwr["old:key"];out ids 2;' &&
+        tabs.length === 1 && tabs[0].active &&
+        tabs[0].url === "https://www.openstreetmap.org/way/123",
+      "A repeated click during a lookup should open just the matching way once"
+    );
+    for (const data of [
+      null,
+      { elements: [] },
+      { elements: [{ type: "node", id: 1 }, { type: "way", id: 2 }] },
+      { elements: [{ type: "node", id: 1 }], remark: "timeout" },
+      { elements: [{ type: "area", id: 1 }] },
+      { elements: [{ type: "node", id: -1 }] },
+    ]) {
+      await lookup(osm, data);
+      check(
+        tabs.length === 1 && editor.querySelector('[role="status"]').textContent,
+        "Stale counts and invalid results should explain the issue without opening a tab"
+      );
+    }
     check(checkbox(first, "old:key").checked, "A legacy mark should load");
     checkbox(first, "old:key").click();
     checkbox(second, "new:key").click();
@@ -170,9 +286,11 @@ function checkUserscript(source) {
         nestedEndpoint(josm).pathname === "/api/interpreter",
       "A complete interpreter URL should be used as provided"
     );
+    const narrowPage = openPage({ width: 320 });
+    checkSettingsLayout(narrowPage, true);
     check(
       nestedEndpoint(level0Link).host === "overpass-api.de" &&
-        openPage().querySelector("output").textContent.includes("Level0"),
+        narrowPage.querySelector("output").textContent.includes("Level0"),
       "An incompatible Level0 server should fall back and explain why after reload"
     );
     saveServer(first, "https://user:secret@custom.example/api/interpreter");
@@ -197,13 +315,13 @@ function checkUserscript(source) {
       "A failed appearance write should restore the checkbox and leave the theme applied"
     );
     rejectedKey = undefined;
-    theme.click();
+    theme.labels[0].click();
     check(
       !theme.checked && first.documentElement.dataset.betterNewkeysTheme === "light",
       "The theme should apply after a successful retry"
     );
     const mono = first.querySelector("#better-newkeys-monospace-toggle");
-    mono.click();
+    mono.labels[0].click();
     check(
       !mono.checked && values.get("monospace") === false,
       "The font toggle should still persist its value"
@@ -215,11 +333,22 @@ function checkUserscript(source) {
         (row) => row.cells[2].textContent
       ).join(",");
     countButton.click();
-    check(readCounts() === "1,2,2,10,", "Count sort should be numeric with blanks last");
+    check(readCounts() === "1,1,2,2,10,", "Count sort should be numeric with blanks last");
     countButton.click();
     check(
-      readCounts() === "10,2,2,1," && checkbox(first, "new:key").checked,
+      readCounts() === "10,2,2,1,1," && checkbox(first, "new:key").checked,
       "Reversing count sort should keep blanks last and preserve review state"
+    );
+    await lookup(osm, { elements: [{ type: "node", id: 9876543210 }] });
+    const other = [...first.querySelectorAll("tbody button")].find((item) => item !== osm);
+    await lookup(other, { elements: [{ type: "relation", id: 42 }] });
+    check(
+      requests.at(-1).host === "custom.example" &&
+        requests.at(-1).searchParams.get("data").includes('nwr["a\\"\\\\b "]') &&
+        tabs[1].url === "https://www.openstreetmap.org/node/9876543210" &&
+        tabs[2].url === "https://www.openstreetmap.org/relation/42" &&
+        !editor.querySelector('[role="status"]').textContent,
+      "Retry and sorting should preserve the saved server, exact key, and element type"
     );
     result.textContent = "PASS";
   } catch (error) {
@@ -227,7 +356,7 @@ function checkUserscript(source) {
   }
 }
 
-test("preserves review, editor, settings, and sort behavior in the browser", () => {
+test("checks editor icons, OSM lookups, review marks, settings, and sorting in the browser", () => {
   const programFiles = process.env["ProgramFiles(x86)"];
   const defaultBrowser = process.platform === "win32" && programFiles
     ? path.join(programFiles, "Microsoft", "Edge", "Application", "msedge.exe")
