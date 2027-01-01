@@ -3,14 +3,10 @@
 // ==UserScript==
 // @name         better-newkeys
 // @namespace    https://github.com/Lumikeiju/openstreetmap
-// @version      1.8.1
+// @version      1.8.3
 // @description  Review OSM Latest Keys, open single-use keys on OpenStreetMap, and customize the Overpass server, theme, and table font.
 // @match        https://osm.janmichel.eu/taginfo/newkeys.htm
-// @resource     josm https://raw.githubusercontent.com/JOSM/josm/388405176a6a57d281e57b7fee91fe8b6a05f6eb/resources/images/logo_32x32x32.png
-// @resource     turbo https://raw.githubusercontent.com/tyrasd/overpass-turbo/10eb73f8dddfb7a4430c0fd606529845733cfc03/turbo.svg
-// @resource     osm https://raw.githubusercontent.com/openstreetmap/openstreetmap-website/4cd0ab0e76027b3d7d831db59d72db91227a4c43/app/assets/favicons/favicon-32x32.png
 // @grant        GM_addStyle
-// @grant        GM_getResourceURL
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_addValueChangeListener
@@ -41,6 +37,22 @@
   const ADDRESSED_SAVE_ERROR = "Could not save the addressed mark. Try again.";
   const CREDITS_ID = "better-newkeys-credits";
   const COLUMN_LABELS = ["Key", "Count", "First Seen", "Last Seen", "Editor"];
+  // Build each drawing once. Clones stay inline even when image loads are blocked.
+  const ICONS = {
+    level0: createIcon(
+      "M3.5 2.5h11q2 0 2 2v9q0 2-2 2h-11q-2 0-2-2v-9q0-2 2-2Z M5 6.5 7.5 9 5 11.5 M10 11.5h3"
+    ),
+    josm: createIcon(
+      "M2 16l1-4 9.5-9.5a2.12 2.12 0 0 1 3 3L6 15Z M10.5 4.5l3 3 M10.5 15.5H16"
+    ),
+    turbo: createIcon("M10.5 1.5 2.75 10h5.5l-.75 6.5L15.25 8h-5.5Z"),
+    osm: createIcon("M1.5 4l5-2 5 2 5-2v12l-5 2-5-2-5 2Z M6.5 2v12 M11.5 4v12"),
+    server: createIcon(
+      "M3 2h12q1.5 0 1.5 1.5V6q0 1.5-1.5 1.5H3Q1.5 7.5 1.5 6V3.5Q1.5 2 3 2Z " +
+      "M3 10.5h12q1.5 0 1.5 1.5v2.5q0 1.5-1.5 1.5H3q-1.5 0-1.5-1.5V12q0-1.5 1.5-1.5Z " +
+      "M4.5 4.75H5 M4.5 13.25H5"
+    )
+  };
   const EDITORS = new Map([
     ["L", { name: "Level0", icon: "level0" }],
     ["J", { name: "JOSM", icon: "josm" }],
@@ -336,6 +348,18 @@
     }
   }
 
+  function createIcon(d) {
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    const path = document.createElementNS(svg.namespaceURI, "path");
+    svg.classList.add("better-newkeys-icon");
+    svg.setAttribute("viewBox", "0 0 18 18");
+    svg.setAttribute("aria-hidden", "true");
+    svg.setAttribute("focusable", "false");
+    path.setAttribute("d", d);
+    svg.append(path);
+    return svg;
+  }
+
   function labelEditorLinks(table) {
     const editorColumnIndex = getEditorColumnIndex(table);
     for (const row of table.tBodies[0].rows) {
@@ -357,7 +381,7 @@
         }
         const editor = EDITORS.get(shortcut);
         if (editor) {
-          link.replaceChildren();
+          link.replaceChildren(ICONS[editor.icon].cloneNode(true));
           link.dataset.betterNewkeysIcon = editor.icon;
           link.setAttribute("aria-label", editor.name);
           link.title = editor.name;
@@ -394,7 +418,7 @@
     form.id = CONTROL_ID;
 
     label.htmlFor = "better-newkeys-overpass-server-input";
-    label.textContent = "Overpass server";
+    label.append(ICONS.server.cloneNode(true), "Overpass server");
     label.title = "Used for OpenStreetMap lookups, JOSM, and Level0";
 
     input.id = "better-newkeys-overpass-server-input";
@@ -623,6 +647,7 @@
     const button = document.createElement("button");
     button.type = "button";
     button.dataset.betterNewkeysIcon = "osm";
+    button.append(ICONS.osm.cloneNode(true));
     button.title = "Open the element on OpenStreetMap in a new tab";
     button.setAttribute(
       "aria-label",
@@ -949,21 +974,6 @@
       updateSite
     );
     insertionPoint.after(credits);
-  }
-
-  function resourceIconStyle(name, fallback) {
-    let url;
-    try {
-      url = GM_getResourceURL(name);
-    } catch {
-      // Keep the shortcut usable if the userscript manager has no cached icon.
-    }
-    if (!url) {
-      return `content: "${fallback}"; width: auto; height: auto; font-weight: 700;`;
-    }
-    return name === "turbo"
-      ? `background-color: currentColor; mask: url("${url}") center / contain no-repeat;`
-      : `background-image: url("${url}");`;
   }
 
   function addStyles() {
@@ -1306,30 +1316,16 @@
                 background: var(--better-newkeys-editor-link-hover);
             }
 
-            [data-better-newkeys-icon]::before {
-                content: "";
+            .better-newkeys-icon {
+                flex: none;
                 width: 1.125rem;
                 height: 1.125rem;
-                background-size: contain;
-                background-repeat: no-repeat;
-            }
-
-            /* Level0 has no favicon. Use a text editor window for it. */
-            [data-better-newkeys-icon="level0"]::before {
-                background-color: currentColor;
-                mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='1' y='2' width='18' height='16' rx='2'/%3E%3Cpath d='m5 7 3 3-3 3m5 0h4'/%3E%3C/svg%3E") center / contain no-repeat;
-            }
-
-            [data-better-newkeys-icon="josm"]::before {
-                ${resourceIconStyle("josm", "J")}
-            }
-
-            [data-better-newkeys-icon="turbo"]::before {
-                ${resourceIconStyle("turbo", "O")}
-            }
-
-            [data-better-newkeys-icon="osm"]::before {
-                ${resourceIconStyle("osm", "OSM")}
+                fill: none;
+                stroke: currentColor;
+                stroke-width: 1.6;
+                stroke-linecap: round;
+                stroke-linejoin: round;
+                pointer-events: none;
             }
 
             #${CONTROL_ID} {
@@ -1359,12 +1355,8 @@
                 font-weight: 700;
             }
 
-            #${CONTROL_ID} > label::before {
-                content: "";
-                width: 1.125rem;
-                height: 1.125rem;
-                background: var(--better-newkeys-editor-link);
-                mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none' stroke='black' stroke-width='1.6' stroke-linecap='round'%3E%3Crect x='1.5' y='2' width='17' height='6.5' rx='2'/%3E%3Crect x='1.5' y='11.5' width='17' height='6.5' rx='2'/%3E%3Cpath d='M5 5.25h.5M5 14.75h.5'/%3E%3C/svg%3E") center / contain no-repeat;
+            #${CONTROL_ID} > label .better-newkeys-icon {
+                color: var(--better-newkeys-editor-link);
             }
 
             #${CONTROL_ID} > input,

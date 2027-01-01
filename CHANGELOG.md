@@ -4,6 +4,18 @@
 
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) · [Semantic Versioning](https://semver.org/) · [Conventional Commits](https://www.conventionalcommits.org/).
 
+## Better NewKeys [v1.8.3] (2027-01-01)
+
+### Changed
+
+- Replaced the editor and server icons with custom inline SVGs that matched both themes and stayed visible when browsers blocked images.
+
+## Better NewKeys [v1.8.2] (2027-01-01)
+
+### Fixed
+
+- Restored the JOSM, Overpass Turbo, and OpenStreetMap icons and kept text shortcuts visible when browsers blocked images.
+
 ## Better NewKeys [v1.8.1] (2026-12-30)
 
 ### Changed
