@@ -35,7 +35,7 @@ async function checkUserscript(source) {
     }
   }
 
-  function openPage({ watchStorage = true, iconsAvailable = true, width = 900 } = {}) {
+  function openPage({ watchStorage = true, width = 900 } = {}) {
     const frame = document.createElement("iframe");
     frame.width = width;
     document.body.append(frame);
@@ -44,6 +44,7 @@ async function checkUserscript(source) {
     const validEndpoint = `${interpreter}?other=value%2Ftest&data=${encodeURIComponent(originalQuery)}`;
     const invalidEndpoint = `${interpreter}?data=&data=ambiguous`;
     const markup = `
+      <meta http-equiv="Content-Security-Policy" content="img-src 'none'">
       <table class="table-sort">
         <thead><tr><th>Key<th>Count<th>FirstSeen<th>LastSeen<th>Editor</thead>
         <tbody>
@@ -68,12 +69,6 @@ async function checkUserscript(source) {
       const style = doc.createElement("style");
       style.textContent = css.replace(/@import .*/g, "");
       doc.head.append(style);
-    };
-    win.GM_getResourceURL = (name) => {
-      if (!iconsAvailable) {
-        throw new Error("Icon unavailable");
-      }
-      return `data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' id='${name}'/%3E`;
     };
     win.GM_openInTab = (url, options) => tabs.push({ url, ...options });
     win.fetch = async (url) => {
@@ -108,6 +103,21 @@ async function checkUserscript(source) {
 
   function nestedEndpoint(link) {
     return new URL(new URL(link.href).searchParams.get("url"));
+  }
+
+  function checkIcon(control) {
+    const svg = control.querySelector("svg");
+    const path = svg?.querySelector("path");
+    const style = (node) => control.ownerDocument.defaultView.getComputedStyle(node);
+    check(
+      path && svg.getAttribute("aria-hidden") === "true" &&
+        svg.getAttribute("focusable") === "false" &&
+        path.getBoundingClientRect().width > 0 &&
+        path.getBoundingClientRect().height > 0 &&
+        style(path).stroke === style(svg).color,
+      `${control.title} should have a visible inline icon with image loading blocked`
+    );
+    return path.getAttribute("d");
   }
 
   function checkbox(doc, key) {
@@ -160,18 +170,19 @@ async function checkUserscript(source) {
   try {
     const first = openPage();
     checkSettingsLayout(first, false);
-    const second = openPage({ iconsAvailable: false });
+    const second = openPage();
     const row = checkbox(first, "old:key").closest("tr");
     const key = row.cells[1].querySelector("a");
     const editor = row.cells[5];
     const osm = editor.querySelector("button");
     const icons = [...editor.querySelectorAll("[data-better-newkeys-icon]")];
     const styles = (node, pseudo) => first.defaultView.getComputedStyle(node, pseudo);
-    const fallback = second.querySelector('button[data-better-newkeys-icon="osm"]');
+    const controls = [first.querySelector("#better-newkeys-overpass-server > label"), ...icons];
     check(
-      second.defaultView.getComputedStyle(fallback, "::before").content.includes("OSM"),
-      "Missing icon resources should leave the shortcut visible"
+      new Set(controls.map(checkIcon)).size === 5,
+      "The server and each editor should have distinct icons"
     );
+    const darkStroke = styles(osm.querySelector("path")).stroke;
     check(
       key.href === "https://taginfo.openstreetmap.org/keys/old:key" &&
         styles(key).color === styles(row.cells[1]).color &&
@@ -181,11 +192,7 @@ async function checkUserscript(source) {
     );
     check(
       icons.map((icon) => icon.dataset.betterNewkeysIcon).join() === "level0,josm,turbo,osm" &&
-        icons.every((icon) => {
-          const image = styles(icon, "::before");
-          return icon.title && icon.getAttribute("aria-label") && !icon.textContent &&
-            (image.maskImage !== "none" || image.backgroundImage !== "none");
-        }) &&
+        icons.every((icon) => icon.title && icon.getAttribute("aria-label") && !icon.textContent) &&
         icons[2].href === "https://overpass-turbo.eu/?Q=example" &&
         icons[0].offsetTop === osm.offsetTop,
       "Labeled editor icons should fit on one line and keep the Turbo URL"
@@ -319,6 +326,11 @@ async function checkUserscript(source) {
     check(
       !theme.checked && first.documentElement.dataset.betterNewkeysTheme === "light",
       "The theme should apply after a successful retry"
+    );
+    controls.forEach(checkIcon);
+    check(
+      styles(osm.querySelector("path")).stroke !== darkStroke,
+      "Icon strokes should follow the active theme"
     );
     const mono = first.querySelector("#better-newkeys-monospace-toggle");
     mono.labels[0].click();
