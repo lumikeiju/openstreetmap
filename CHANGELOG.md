@@ -4,6 +4,13 @@
 
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) · [Semantic Versioning](https://semver.org/) · [Conventional Commits](https://www.conventionalcommits.org/).
 
+## Better NewKeys [v1.8.4] (2027-01-01)
+
+### Fixed
+
+- Switched single-use key lookups to POST on all Overpass servers, fixing failures on FairwayMapper.
+- Replaced generic lookup failures with specific messages for access errors, rate limits, timeouts, and invalid responses.
+
 ## Better NewKeys [v1.8.3] (2027-01-01)
 
 ### Changed
