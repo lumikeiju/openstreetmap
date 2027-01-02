@@ -3,7 +3,7 @@
 // ==UserScript==
 // @name         better-newkeys
 // @namespace    https://github.com/Lumikeiju/openstreetmap
-// @version      1.8.3
+// @version      1.8.4
 // @description  Review OSM Latest Keys, open single-use keys on OpenStreetMap, and customize the Overpass server, theme, and table font.
 // @match        https://osm.janmichel.eu/taginfo/newkeys.htm
 // @grant        GM_addStyle
@@ -11,6 +11,9 @@
 // @grant        GM_setValue
 // @grant        GM_addValueChangeListener
 // @grant        GM_openInTab
+// @grant        GM_xmlhttpRequest
+// @connect      overpass-api.de
+// @connect      api.fairwaymapper.com
 // @run-at       document-idle
 // @noframes
 // ==/UserScript==
@@ -30,6 +33,7 @@
   const NEXT_FONT = "atkinson-hyperlegible-next";
   const MONOSPACE_FONT = "atkinson-hyperlegible-mono";
   const ORIGINAL_OVERPASS_HOST = "overpass-api.de";
+  const LOOKUP_TIMEOUT_MS = 20000;
   const CONTROL_ID = "better-newkeys-overpass-server";
   const THEME_TOGGLE_ID = "better-newkeys-theme-toggle";
   const MONOSPACE_TOGGLE_ID = "better-newkeys-monospace-toggle";
@@ -611,34 +615,64 @@
     return refreshOnFocus;
   }
 
-  async function findSingleElement(server, key) {
-    const endpoint = getServerInterpreter(server);
-    // A second match means the count is stale. Only count objects with the key.
-    endpoint.searchParams.set(
-      "data",
-      `[out:json][timeout:15];nwr[${JSON.stringify(key)}];out ids 2;`
-    );
-    const response = await fetch(endpoint.href, {
-      credentials: "omit",
-      signal: AbortSignal.timeout(20000)
+  // Only display our own messages. Request errors can include a private server URL.
+  class LookupError extends Error {}
+
+  function checkLookupStatus(status) {
+    if (status >= 200 && status < 300) {
+      return;
+    }
+    if (status === 401 || status === 403) {
+      throw new LookupError(`Check Overpass access (HTTP ${status}).`);
+    }
+    if (status === 429) {
+      throw new LookupError("Overpass rate limit (HTTP 429). Try later.");
+    }
+    throw new LookupError(`Overpass error (HTTP ${status}).`);
+  }
+
+  async function queryOverpass(endpoint, query) {
+    // The saved server may require POST or disallow page requests from Latest Keys.
+    const result = await new Promise((resolve, reject) => {
+      GM_xmlhttpRequest({
+        method: "POST",
+        url: endpoint.href,
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+          // Extension requests can lack the browser referrer used to identify clients.
+          "User-Agent": "Better-NewKeys (https://github.com/lumikeiju/openstreetmap)"
+        },
+        data: new URLSearchParams({ data: query }).toString(),
+        anonymous: true,
+        timeout: LOOKUP_TIMEOUT_MS,
+        onload: resolve,
+        onerror: reject,
+        onabort: reject,
+        ontimeout: () => reject(new DOMException("", "TimeoutError"))
+      });
     });
-    if (!response.ok) {
-      throw new Error("Overpass request failed");
+    checkLookupStatus(result.status);
+    return JSON.parse(result.responseText);
+  }
+
+  async function findSingleElement(server, key) {
+    // A second match means the count is stale. Only count objects with the key.
+    const query = `[out:json][timeout:15];nwr[${JSON.stringify(key)}];out ids 2;`;
+    const result = await queryOverpass(getServerInterpreter(server), query);
+    if (result?.remark || !Array.isArray(result?.elements)) {
+      throw new LookupError("Incomplete Overpass response.");
     }
-    const { elements, remark } = await response.json();
-    if (remark || !Array.isArray(elements)) {
-      throw new Error("Incomplete Overpass response");
-    }
+    const { elements } = result;
     if (elements.length !== 1) {
       return null;
     }
-    const { type, id } = elements[0];
+    const { type, id } = elements[0] ?? {};
     if (
       !["node", "way", "relation"].includes(type) ||
       !Number.isSafeInteger(id) ||
       id <= 0
     ) {
-      throw new Error("Invalid OSM element");
+      throw new LookupError("Invalid element in Overpass response.");
     }
     return `https://www.openstreetmap.org/${type}/${id}`;
   }
@@ -668,8 +702,9 @@
       }
       button.setAttribute("aria-busy", "true");
       status.textContent = "Looking up…";
+      let url;
       try {
-        const url = await findSingleElement(settings.server, key);
+        url = await findSingleElement(settings.server, key);
         if (!url) {
           status.textContent = "No unique match";
           return;
@@ -678,8 +713,18 @@
           active: !event.ctrlKey && !event.metaKey && event.button !== 1
         });
         status.textContent = "";
-      } catch {
-        status.textContent = "Lookup failed. Try again.";
+      } catch (error) {
+        if (url) {
+          status.textContent = "Could not open the OpenStreetMap tab.";
+        } else if (error instanceof LookupError) {
+          status.textContent = error.message;
+        } else if (error?.name === "TimeoutError") {
+          status.textContent = "Overpass timed out. Try again.";
+        } else if (error instanceof SyntaxError) {
+          status.textContent = "Invalid Overpass response.";
+        } else {
+          status.textContent = "Cannot reach Overpass. Check server access.";
+        }
       } finally {
         button.removeAttribute("aria-busy");
       }

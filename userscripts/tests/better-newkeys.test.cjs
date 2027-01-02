@@ -71,9 +71,11 @@ async function checkUserscript(source) {
       doc.head.append(style);
     };
     win.GM_openInTab = (url, options) => tabs.push({ url, ...options });
-    win.fetch = async (url) => {
-      requests.push(new URL(url));
-      return { ok: response !== null, json: async () => response };
+    win.fetch = undefined;
+    win.GM_xmlhttpRequest = (request) => {
+      requests.push(request);
+      const { event, status, responseText } = response;
+      queueMicrotask(() => request["on" + event]({ status, responseText }));
     };
     win.GM_getValue = (key, fallback) =>
       values.has(key) ? values.get(key) : fallback;
@@ -152,8 +154,12 @@ async function checkUserscript(source) {
     );
   }
 
-  function lookup(button, data) {
-    response = data;
+  function lookup(button, data, { event = "load", status = 200 } = {}) {
+    response = {
+      event,
+      status,
+      responseText: typeof data === "string" ? data : JSON.stringify(data),
+    };
     button.click();
     check(button.getAttribute("aria-busy") === "true", "Lookup should start on click");
     return new Promise((resolve) => {
@@ -198,7 +204,8 @@ async function checkUserscript(source) {
       "Labeled editor icons should fit on one line and keep the Turbo URL"
     );
     check(
-      !requests.length && first.querySelectorAll("tbody button").length === 2 &&
+      !requests.length &&
+        first.querySelectorAll("tbody button").length === 2 &&
         [...first.querySelectorAll("tbody button")].every((button) =>
           button.closest("tr").cells[2].textContent === "1"),
       "Only single-use rows should offer OSM, without any automatic lookups"
@@ -207,9 +214,8 @@ async function checkUserscript(source) {
     osm.click();
     await pending;
     check(
-      requests.length === 1 && requests[0].host === "api.openstreetmap.fr" &&
-        requests[0].pathname === "/oapi/interpreter" &&
-        requests[0].searchParams.get("data") === '[out:json][timeout:15];nwr["old:key"];out ids 2;' &&
+      requests.length === 1 && requests[0].url === "https://api.openstreetmap.fr/oapi/interpreter" &&
+        new URLSearchParams(requests[0].data).get("data") === '[out:json][timeout:15];nwr["old:key"];out ids 2;' &&
         tabs.length === 1 && tabs[0].active &&
         tabs[0].url === "https://www.openstreetmap.org/way/123",
       "A repeated click during a lookup should open just the matching way once"
@@ -351,16 +357,75 @@ async function checkUserscript(source) {
       readCounts() === "10,2,2,1,1," && checkbox(first, "new:key").checked,
       "Reversing count sort should keep blanks last and preserve review state"
     );
+    const custom = "https://custom.example/mirror/api/interpreter?option=a%2Fb&mode=fast";
+    saveServer(first, custom);
     await lookup(osm, { elements: [{ type: "node", id: 9876543210 }] });
     const other = [...first.querySelectorAll("tbody button")].find((item) => item !== osm);
     await lookup(other, { elements: [{ type: "relation", id: 42 }] });
     check(
-      requests.at(-1).host === "custom.example" &&
-        requests.at(-1).searchParams.get("data").includes('nwr["a\\"\\\\b "]') &&
+      requests.at(-1).url === custom &&
+        new URLSearchParams(requests.at(-1).data).get("data").includes('nwr["a\\"\\\\b "]') &&
         tabs[1].url === "https://www.openstreetmap.org/node/9876543210" &&
         tabs[2].url === "https://www.openstreetmap.org/relation/42" &&
         !editor.querySelector('[role="status"]').textContent,
       "Retry and sorting should preserve the saved server, exact key, and element type"
+    );
+
+    const fairway = "https://api.fairwaymapper.com/k/YOUR_KEY/api";
+    const requestCount = requests.length;
+    const tabCount = tabs.length;
+    saveServer(first, fairway);
+    const status = editor.querySelector('[role="status"]');
+    const failures = [
+      [{ status: 401 }, "401"],
+      [{ status: 403 }, "403"],
+      [{ status: 429 }, "429"],
+      [{ status: 504 }, "504"],
+      [{ event: "timeout" }, "timed out"],
+      [{ event: "error" }, "Overpass"],
+      [{ event: "abort" }, "Overpass"],
+      [{ status: 200 }, "Invalid Overpass response"],
+    ];
+    for (const [reply, expected] of failures) {
+      await lookup(osm, fairway, reply);
+      check(
+        tabs.length === tabCount && status.textContent.includes(expected) &&
+          !status.textContent.includes("YOUR_KEY"),
+        "Lookups should report " + expected + " without exposing the key or opening a tab"
+      );
+    }
+    const retry = lookup(osm, { elements: [{ type: "node", id: 4215122318 }] });
+    osm.click();
+    await retry;
+    const post = requests.at(-1);
+    check(
+      requests.length === requestCount + failures.length + 1 &&
+        post.url === fairway + "/interpreter" && post.data === requests[0].data &&
+        tabs.length === tabCount + 1 &&
+        tabs.at(-1).url === "https://www.openstreetmap.org/node/4215122318" &&
+        !status.textContent,
+      "A retry should preserve the API key path and send the same query once"
+    );
+    saveServer(first, "https://overpass-api.de");
+    const openInTab = first.defaultView.GM_openInTab;
+    first.defaultView.GM_openInTab = () => {
+      throw new Error("Tab permission denied");
+    };
+    await lookup(osm, { elements: [{ type: "way", id: 123 }] });
+    first.defaultView.GM_openInTab = openInTab;
+    check(
+      requests.at(-1).url === interpreter && status.textContent.includes("OpenStreetMap tab"),
+      "A tab error should be distinct from a failed lookup"
+    );
+    check(
+      requests.every((request) =>
+        request.method === "POST" && request.anonymous === true && request.timeout === 20000 &&
+        request.headers["Content-Type"] === "application/x-www-form-urlencoded" &&
+        request.headers["User-Agent"].includes("Better-NewKeys") &&
+        !new URL(request.url).searchParams.has("data") &&
+        new URLSearchParams(request.data).getAll("data").length === 1
+      ),
+      "Every server should receive one anonymous form POST with the query in the body"
     );
     result.textContent = "PASS";
   } catch (error) {
@@ -368,16 +433,25 @@ async function checkUserscript(source) {
   }
 }
 
+const source = fs.readFileSync(
+  path.join(__dirname, "../better-newkeys.user.js"),
+  "utf8"
+);
+
+test("declares the default and keyed Overpass hosts without wildcard access", () => {
+  assert.match(source, /^\/\/ @grant\s+GM_xmlhttpRequest\s*$/m);
+  assert.deepEqual(
+    Array.from(source.matchAll(/^\/\/ @connect\s+(\S+)/gm), (match) => match[1]),
+    ["overpass-api.de", "api.fairwaymapper.com"]
+  );
+});
+
 test("checks editor icons, OSM lookups, review marks, settings, and sorting in the browser", () => {
   const programFiles = process.env["ProgramFiles(x86)"];
   const defaultBrowser = process.platform === "win32" && programFiles
     ? path.join(programFiles, "Microsoft", "Edge", "Application", "msedge.exe")
     : "chromium";
   const browser = process.env.BETTER_NEWKEYS_BROWSER ?? defaultBrowser;
-  const source = fs.readFileSync(
-    path.join(__dirname, "../better-newkeys.user.js"),
-    "utf8"
-  );
   const tempRoot = fs.realpathSync(os.tmpdir());
   const directory = fs.mkdtempSync(path.join(tempRoot, "better-newkeys-"));
   const fixture = path.join(directory, "check.html");
